@@ -589,6 +589,8 @@ async function loadEvent(eventId) {
 }
 
 async function init() {
+  document.documentElement.setAttribute("data-theme", "light");
+  document.getElementById("btn-theme").textContent = "🌙 Dark";
   initThreeScene();
   const res = await fetch("web_data/events_index.json");
   eventsIndex = await res.json();
