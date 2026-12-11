@@ -1,0 +1,21 @@
+[package]
+name = "tds01_geo"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "tds01_geo"
+path = "src/geometry.rs"
+
+[dependencies]
+anyhow = "1.0"
+nalgebra = "0.33"
+netcdf = "0.10"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

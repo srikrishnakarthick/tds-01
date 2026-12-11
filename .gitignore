@@ -1,0 +1,6 @@
+target/
+*.nc
+*.bin
+*.grd
+*.tif
+__pycache__/

@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TDS-01 HH Payload — Solar Occultation Geometry Dashboard</title>
+  <link rel="stylesheet" href="style.css?v=3" />
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-block">
+      <h1>TDS-01 HH Payload · Solar Occultation Geometry</h1>
+      <span class="subtitle">WGS-84 Geodetic Ray-Tracing · JPL DE440 · ETOPO2022 + EGM2008 (1′)</span>
+    </div>
+    <div class="kpi-strip">
+      <div class="kpi"><span class="kpi-label">Filtered Events</span><span id="kpi-events" class="kpi-val">—</span></div>
+      <div class="kpi"><span class="kpi-label">UTC Timestamp</span><span id="kpi-utc" class="kpi-val">—</span></div>
+      <div class="kpi"><span class="kpi-label">Live h<sub>TP</sub></span><span id="kpi-htp" class="kpi-val">—</span></div>
+      <div class="kpi"><span class="kpi-label">Live R<sub>s</sub></span><span id="kpi-rs" class="kpi-val">—</span></div>
+      <div class="kpi"><span class="kpi-label">Beam (Unatt / Atm / Blk)</span><span id="kpi-phi" class="kpi-val">—</span></div>
+      <div class="kpi"><span class="kpi-label">Centroid P<sub>geom</sub></span><span id="kpi-cent" class="kpi-val">—</span></div>
+      <button id="btn-theme" type="button" class="theme-btn" title="Switch Dark / Light Theme">☀ Light</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <div class="panel">
+        <h2>Event Catalog Filter</h2>
+        <div class="control-row">
+          <label for="regime-filter">Regime</label>
+          <select id="regime-filter">
+            <option value="ALL">All Regimes</option>
+            <option value="Ingress">Ingress (Sunset)</option>
+            <option value="Egress">Egress (Sunrise)</option>
+            <option value="Grazing">Grazing Skim</option>
+          </select>
+        </div>
+        <div class="control-row">
+          <label for="region-filter">Region</label>
+          <select id="region-filter">
+            <option value="ALL">All Continents &amp; Oceans</option>
+            <optgroup label="Continents">
+              <option value="Africa">Africa</option>
+              <option value="Asia">Asia</option>
+              <option value="Europe">Europe</option>
+              <option value="North America">North America</option>
+              <option value="South America">South America</option>
+              <option value="Oceania">Oceania / Australia</option>
+              <option value="Antarctica">Antarctica</option>
+            </optgroup>
+            <optgroup label="Oceans">
+              <option value="Indian Ocean">Indian Ocean</option>
+              <option value="Pacific Ocean">Pacific Ocean</option>
+              <option value="Atlantic Ocean">Atlantic Ocean</option>
+              <option value="Southern Ocean">Southern Ocean</option>
+              <option value="Arctic Ocean">Arctic Ocean</option>
+            </optgroup>
+          </select>
+        </div>
+        <div class="control-row">
+          <label for="search-input">Event ID</label>
+          <input id="search-input" type="number" min="0" max="659" placeholder="0 – 659" />
+        </div>
+        <div class="event-list" id="event-list">Loading catalog...</div>
+      </div>
+
+      <div class="panel">
+        <h2>Real-Time Playback (1× Speed)</h2>
+        <div class="playback-controls">
+          <button id="btn-prev" type="button" title="Previous step">◀</button>
+          <button id="btn-play" type="button">▶ Play</button>
+          <button id="btn-next" type="button" title="Next step">▶</button>
+          <span id="step-counter">0 / 0</span>
+        </div>
+        <input id="time-slider" type="range" min="0" max="0" value="0" />
+        <div class="meta-grid" id="event-meta"></div>
+      </div>
+    </aside>
+
+    <section class="workspace">
+      <div class="card map-card">
+        <div class="card-header">
+          <h3>1. Ground Footprint ∂G(t) &amp; Centroid P<sub>geom</sub>(t)</h3>
+          <div class="header-actions">
+            <button id="btn-zoom-in" type="button" class="mini-btn" title="Zoom In">+</button>
+            <button id="btn-zoom-out" type="button" class="mini-btn" title="Zoom Out">−</button>
+            <button id="btn-focus-map" type="button" class="mini-btn" title="Focus on Footprint">⊕ Focus</button>
+            <button id="btn-reset-map" type="button" class="mini-btn" title="Reset Global View">🌐 Global</button>
+            <label class="toggle"><input type="checkbox" id="toggle-all-tracks" checked /> All 660</label>
+          </div>
+        </div>
+        <div id="map-plot" class="plot-box"></div>
+      </div>
+
+      <div class="card globe-card">
+        <div class="card-header">
+          <h3>2. 3D ECI TOD Geometry (True Scale: Earth + 70 km Shell + S/C + Chief Ray)</h3>
+          <div class="header-actions">
+            <button id="btn-reset-3d" type="button" class="mini-btn" title="Reset 3D Camera">Reset Cam</button>
+            <label class="toggle"><input type="checkbox" id="toggle-follow-sc" checked /> Track S/C</label>
+          </div>
+        </div>
+        <div id="three-container" class="plot-box"></div>
+      </div>
+
+      <div class="card chart-card">
+        <div class="card-header">
+          <h3>3. Solar Disk Beam Partition Φ(t) &amp; Tangent Altitude h<sub>TP</sub>(t)</h3>
+        </div>
+        <div id="partition-plot" class="plot-box"></div>
+      </div>
+
+      <div class="card chart-card">
+        <div class="card-header">
+          <h3>4. 70-Shell Slant Path ⟨Δs<sub>m</sub>(t)⟩ &amp; Cumulative Fraction Φ<sub>m</sub>(t)</h3>
+        </div>
+        <div id="shell-plot" class="plot-box"></div>
+      </div>
+
+      <div class="card breakdown-card">
+        <div class="card-header">
+          <h3>5. Instantaneous Beam Budget &amp; Per-Shell Attenuation ΔΦ<sub>m</sub>(t)</h3>
+        </div>
+        <div id="breakdown-plot" class="plot-box"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js?v=3"></script>
+</body>
+</html>
