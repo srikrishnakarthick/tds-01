@@ -60,11 +60,20 @@ function sampleEventAt(tSec) {
   const s0 = steps[lo];
   const s1 = steps[hi];
   const f = (tSec - s0.t) / Math.max(1e-9, s1.t - s0.t);
+  const s_phi = (Array.isArray(s0.s_phi) && Array.isArray(s1.s_phi))
+    ? s0.s_phi.map((v, i) => lerp(v, s1.s_phi[i] ?? v, f))
+    : undefined;
+
   return {
     t: tSec,
     r_s: lerpVec3(s0.r_s, s1.r_s, f),
     r_sun: lerpVec3(s0.r_sun, s1.r_sun, f),
-    h_tp: lerp(s0.h_tp, s1.h_tp, f)
+    h_tp: lerp(s0.h_tp, s1.h_tp, f),
+    p_unatt: typeof s0.p_unatt === "number" ? lerp(s0.p_unatt, s1.p_unatt ?? s0.p_unatt, f) : undefined,
+    p_atm: typeof s0.p_atm === "number" ? lerp(s0.p_atm, s1.p_atm ?? s0.p_atm, f) : undefined,
+    p_block: typeof s0.p_block === "number" ? lerp(s0.p_block, s1.p_block ?? s0.p_block, f) : undefined,
+    phi_terrain: typeof s0.phi_terrain === "number" ? lerp(s0.phi_terrain, s1.phi_terrain ?? s0.phi_terrain, f) : undefined,
+    s_phi
   };
 }
 
@@ -1169,6 +1178,7 @@ function circleSegmentFrac(d) {
 }
 
 function computeRayFractionsAtStep(s) {
+
   const rS = s.r_s;
   const rSun = s.r_sun;
   const dSunX = rSun[0] - rS[0], dSunY = rSun[1] - rS[1], dSunZ = rSun[2] - rS[2];

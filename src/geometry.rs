@@ -564,16 +564,26 @@ fn evaluate_timestep(
             continue;
         }
         if h_min <= H_TOPO_MAX {
-            let (_, dh_clear) = brent_min(
-                |s| {
-                    let (lat, lon, h) = ecef_to_wgs84(r_s_ecef + s * u_ray);
-                    h - relief.sample_km(lat, lon)
-                },
-                s_near,
-                s_far,
-                1e-2,
-            );
-            if dh_clear < 0.0 {
+            let clearance = |s: f64| -> f64 {
+                let (lat, lon, h) = ecef_to_wgs84(r_s_ecef + s * u_ray);
+                h - relief.sample_km(lat, lon)
+            };
+            // Coarse scan across [s_near, s_far] to bracket the deepest ridge/valley
+            const N_SCAN: usize = 64;
+            let ds = (s_far - s_near) / (N_SCAN as f64);
+            let mut best_i = 0usize;
+            let mut best_dh = f64::INFINITY;
+            for i in 0..=N_SCAN {
+                let dh = clearance(s_near + (i as f64) * ds);
+                if dh < best_dh {
+                    best_dh = dh;
+                    best_i = i;
+                }
+            }
+            let s_a = s_near + (best_i.saturating_sub(1) as f64) * ds;
+            let s_b = (s_near + ((best_i + 1).min(N_SCAN) as f64) * ds).min(s_far);
+            let (_, dh_clear) = brent_min(clearance, s_a, s_b, 1e-2);
+            if dh_clear < 0.0 || best_dh < 0.0 {
                 phi_terrain += w;
                 phi_blocked += w;
                 continue;
