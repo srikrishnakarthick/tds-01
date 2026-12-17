@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sun–Earth–Spacecraft · TDS-01</title>
+  <link rel="stylesheet" href="style.css?v=14" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/topojson-client@3/dist/topojson-client.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+  <style>
+    body.event-body {
+      height: auto;
+      min-height: 100vh;
+      overflow-y: auto;
+      background: #f1f5f9;
+      color: #1e293b;
+    }
+    .page-shell {
+      max-width: 1280px;
+      margin: 18px auto 32px;
+      padding: 0 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .viewer-box {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 620px;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid #cbd5e1;
+      background: #04060b;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+    }
+    .viewer-box:fullscreen {
+      width: 100vw;
+      height: 100vh;
+      border-radius: 0;
+      border: none;
+    }
+    #three-container {
+      width: 100%;
+      flex: 1;
+      min-height: 0;
+    }
+    .cam-pad {
+      position: absolute;
+      right: 14px;
+      bottom: 14px;
+      background: rgba(15, 23, 42, 0.88);
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      color: #e2e8f0;
+      font-size: 0.72rem;
+      user-select: none;
+      z-index: 10;
+    }
+    .cam-section { display: flex; flex-direction: column; gap: 4px; align-items: center; }
+    .cam-label { font-size: 0.63rem; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8; font-weight: 700; }
+    .cam-row { display: flex; gap: 4px; justify-content: center; }
+    .cam-btn {
+      background: #1e293b;
+      color: #f8fafc;
+      border: 1px solid #475569;
+      border-radius: 5px;
+      padding: 4px 8px;
+      min-width: 30px;
+      font-size: 0.74rem;
+      cursor: pointer;
+    }
+    .cam-btn:hover { background: #334155; }
+    .cam-btn:active { background: #0284c7; }
+  </style>
+</head>
+<body class="event-body">
+  <header class="topbar">
+    <div class="title-block">
+      <a href="index.html" class="back-btn">← All Events</a>
+      <h1 id="event-title">Event #</h1>
+    </div>
+  </header>
+
+  <div class="page-shell">
+    <div id="viewer-box" class="viewer-box">
+      <div class="playback-bar" style="flex-wrap:wrap;gap:8px;padding:8px 12px;background:#f8fafc;border-bottom:1px solid #cbd5e1;color:#1e293b;align-items:center;">
+        <span id="event-space-title" style="font-weight:700;font-size:0.86rem;margin-right:8px;">Occultation Event #0000: As viewed from Space</span>
+        <button id="btn-play" type="button">▶ Play</button>
+        <label style="color:#475569;font-weight:600;display:flex;align-items:center;gap:4px;">Speed:
+          <select id="speed-select" style="padding:3px 6px;border-radius:4px;border:1px solid #94a3b8;">
+            <option value="1" selected>1× (Real-Time)</option>
+            <option value="5">5×</option>
+            <option value="10">10×</option>
+            <option value="30">30×</option>
+            <option value="60">60×</option>
+          </select>
+        </label>
+        <button id="btn-reset-time" type="button">Reset to Event Start</button>
+        <span id="kpi-utc" style="font-variant-numeric:tabular-nums;font-weight:600;color:#0284c7;font-size:0.78rem;padding:3px 8px;background:#ffffff;border:1px solid #cbd5e1;border-radius:5px;white-space:nowrap;">—</span>
+        <div style="flex:1;"></div>
+        <button id="btn-fullscreen" type="button">⛶ Fullscreen</button>
+      </div>
+
+      <div id="three-container" style="width:100%;flex:1;min-height:0;"></div>
+
+      <div class="legend-overlay">
+        <div class="legend-row" style="font-weight:700;color:#f8fafc;margin-bottom:2px;">Frame: Heliocentric (Sun at 0,0,0)</div>
+        <div class="legend-row"><span class="dot" style="background:#f59e0b;"></span> Sun (true R<sub>☉</sub> = 695,700 km)</div>
+        <div class="legend-row"><span class="dot" style="background:#1d4ed8;"></span> Earth (WGS-84, rotating by GMST)</div>
+        <div class="legend-row"><span class="dot" style="background:#ef4444;"></span> Spin Axis</div>
+        <div class="legend-row"><span class="dot" style="background:#fef08a;"></span> Prime Meridian (0° Lon)</div>
+        <div class="legend-row"><span class="dot" style="background:#facc15;"></span> Satellite &amp; Sun-to-S/C Viewing Cone</div>
+      </div>
+
+      <div class="cam-pad">
+        <div class="cam-section">
+          <div class="cam-label">Zoom</div>
+          <div class="cam-row">
+            <button id="btn-zoom-in" class="cam-btn" type="button">+</button>
+            <button id="btn-zoom-out" class="cam-btn" type="button">−</button>
+          </div>
+        </div>
+        <div class="cam-section">
+          <div class="cam-label">Pan</div>
+          <div class="cam-row"><button id="btn-pan-up" class="cam-btn" type="button">↑</button></div>
+          <div class="cam-row">
+            <button id="btn-pan-left" class="cam-btn" type="button">←</button>
+            <button id="btn-pan-down" class="cam-btn" type="button">↓</button>
+            <button id="btn-pan-right" class="cam-btn" type="button">→</button>
+          </div>
+        </div>
+        <div class="cam-section">
+          <div class="cam-label">Yaw / Pitch / Roll</div>
+          <div class="cam-row">
+            <button id="btn-yaw-left" class="cam-btn" type="button">Yaw−</button>
+            <button id="btn-yaw-right" class="cam-btn" type="button">Yaw+</button>
+          </div>
+          <div class="cam-row">
+            <button id="btn-pitch-up" class="cam-btn" type="button">Pit+</button>
+            <button id="btn-pitch-down" class="cam-btn" type="button">Pit−</button>
+          </div>
+          <div class="cam-row">
+            <button id="btn-roll-left" class="cam-btn" type="button">Rol−</button>
+            <button id="btn-roll-right" class="cam-btn" type="button">Rol+</button>
+          </div>
+        </div>
+        <button id="btn-cam-reset" class="cam-btn" type="button" style="width:100%;">Reset View</button>
+      </div>
+    </div>
+  
+    <div id="geo-box" class="viewer-box" style="height:460px;">
+      <div class="playback-bar" style="gap:8px;padding:8px 12px;background:#f8fafc;border-bottom:1px solid #cbd5e1;color:#1e293b;align-items:center;">
+        <div class="box-playback-ctrls" style="display:inline-flex;align-items:center;gap:6px;margin-left:8px;"><button type="button" class="sync-play-btn" data-ctrl="zoom" style="padding:3px 9px;font-size:0.74rem;font-weight:600;border:1px solid #cbd5e1;border-radius:5px;background:#ffffff;color:#0f172a;cursor:pointer;">Play</button><select class="sync-speed-sel" data-ctrl="zoom" style="padding:2px 6px;font-size:0.74rem;border:1px solid #cbd5e1;border-radius:5px;background:#ffffff;color:#0f172a;cursor:pointer;"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="5">5×</option></select></div>
+        <span style="font-weight:700;font-size:0.86rem;">Zoomed Geodesic Limb &amp; 3D Atmospheric Attenuation Volume</span>
+        
+        <div style="flex:1;"></div>
+        <span id="geo-htp" style="font-variant-numeric:tabular-nums;font-weight:600;color:#0284c7;font-size:0.78rem;padding:3px 8px;background:#ffffff;border:1px solid #cbd5e1;border-radius:5px;white-space:nowrap;">h<sub>TP</sub>: —</span>
+        <button id="btn-geo-reset" type="button">Reset Geodesic View</button>
+        <button id="btn-geo-fullscreen" type="button">⛶ Fullscreen</button>
+      </div>
+      <div id="geo-container" style="width:100%;flex:1;min-height:0;"></div>
+      <div class="legend-overlay">
+        <div class="legend-row"><span class="dot" style="background:#1d4ed8;"></span> WGS-84 Earth Limb</div>
+        <div class="legend-row"><span class="dot" style="background:#38bdf8;"></span> 70 km Atmospheric Shell</div>
+        <div class="legend-row"><span class="dot" style="background:#facc15;"></span> Viewing Cone (S/C → Sun)</div>
+        <div class="legend-row"><span class="dot" style="background:#f97316;"></span> 3D Attenuated Atmosphere Volume</div>
+      </div>
+    </div>
+
+    <div id="map-box" class="viewer-box" style="height:440px;">
+      <div class="playback-bar" style="gap:8px;padding:8px 12px;background:#f8fafc;border-bottom:1px solid #cbd5e1;color:#1e293b;align-items:center;">
+        <span style="font-weight:700;font-size:0.86rem;">Ground footprint of unattenuated and attenuated light</span>
+        
+        <div style="flex:1;"></div>
+        <div class="box-playback-ctrls" style="display:inline-flex;align-items:center;gap:6px;margin-left:8px;"><button type="button" class="sync-play-btn" data-ctrl="map" style="padding:3px 9px;font-size:0.74rem;font-weight:600;border:1px solid #cbd5e1;border-radius:5px;background:#ffffff;color:#0f172a;cursor:pointer;">Play</button><select class="sync-speed-sel" data-ctrl="map" style="padding:2px 6px;font-size:0.74rem;border:1px solid #cbd5e1;border-radius:5px;background:#ffffff;color:#0f172a;cursor:pointer;"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="5">5×</option></select></div>
+        <span id="map-coords" style="font-variant-numeric:tabular-nums;font-weight:600;color:#0284c7;font-size:0.78rem;padding:3px 8px;background:#ffffff;border:1px solid #cbd5e1;border-radius:5px;white-space:nowrap;">TP: —</span>
+        <button id="btn-map-fullscreen" type="button">⛶ Fullscreen</button>
+      </div>
+      <div id="map-container" style="width:100%;flex:1;min-height:0;background:#dbeafe;position:relative;">
+        <canvas id="earth-map-canvas" style="width:100%;height:100%;display:block;"></canvas>
+      </div>
+      <div id="map-legend" class="legend-overlay" style="background:rgba(255,255,255,0.92);color:#1e293b;border:1px solid #cbd5e1;box-shadow:0 2px 8px rgba(15,23,42,0.12);transition:top 0.15s,bottom 0.15s,left 0.15s,right 0.15s;">
+        <div class="legend-row"><span class="dot" style="background:#f97316;"></span> Attenuated Atmospheric Footprint (0–70 km)</div>
+        <div class="legend-row"><span class="dot" style="background:#facc15;"></span> Unattenuated Light Footprint (&gt;70 km)</div>
+        <div class="legend-row"><span class="dot" style="background:#38bdf8;"></span> Sub-Satellite Point</div>
+        <div class="legend-row"><span style="display:inline-block;width:10px;text-align:center;font-weight:700;color:#0f172a;line-height:1;">+</span> Central Tangent Point</div>
+      </div>
+    </div>
+
+    <div id="charts-box" class="viewer-box" style="height:auto;min-height:360px;background:#ffffff;">
+      <div class="playback-bar" style="gap:8px;padding:8px 12px;background:#f8fafc;border-bottom:1px solid #cbd5e1;color:#1e293b;align-items:center;">
+        <span style="font-weight:700;font-size:0.86rem;">Regional Contribution to Occultation</span>
+        <div style="flex:1;"></div>
+        <div class="box-playback-ctrls" style="display:inline-flex;align-items:center;gap:6px;margin-left:8px;"><button type="button" class="sync-play-btn" data-ctrl="charts" style="padding:3px 9px;font-size:0.74rem;font-weight:600;border:1px solid #cbd5e1;border-radius:5px;background:#ffffff;color:#0f172a;cursor:pointer;">Play</button><select class="sync-speed-sel" data-ctrl="charts" style="padding:2px 6px;font-size:0.74rem;border:1px solid #cbd5e1;border-radius:5px;background:#ffffff;color:#0f172a;cursor:pointer;"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="5">5×</option></select></div>
+        <span id="charts-readout" style="font-variant-numeric:tabular-nums;font-weight:600;color:#0284c7;font-size:0.78rem;padding:3px 8px;background:#ffffff;border:1px solid #cbd5e1;border-radius:5px;white-space:nowrap;">t: —</span>
+      </div>
+      <div id="charts-grid" style="display:grid;grid-template-columns:1.45fr 1fr 0.9fr;gap:28px;padding:18px 22px 16px 22px;align-items:stretch;width:100%;box-sizing:border-box;">
+        <div style="min-width:0;display:flex;flex-direction:column;">
+          <div style="display:flex;flex-wrap:wrap;gap:14px;justify-content:center;font-size:0.75rem;color:#1e293b;margin-bottom:6px;font-weight:500;">
+            <span style="display:inline-flex;align-items:center;gap:5px;"><span style="display:inline-block;width:18px;border-top:2px dashed #0f172a;"></span>h_TP (km)</span>
+            <span style="display:inline-flex;align-items:center;gap:5px;"><span style="display:inline-block;width:12px;height:8px;background:#fde047;border:1px solid #eab308;"></span>Φ_unatt</span>
+            <span style="display:inline-flex;align-items:center;gap:5px;"><span style="display:inline-block;width:12px;height:8px;background:#38bdf8;border:1px solid #0284c7;"></span>Φ_atm</span>
+            <span style="display:inline-flex;align-items:center;gap:5px;"><span style="display:inline-block;width:12px;height:8px;background:#f87171;border:1px solid #dc2626;"></span>Φ_blocked</span>
+          </div>
+          <canvas id="chart-timeseries" style="width:100%;height:260px;display:block;"></canvas>
+        </div>
+        <div style="min-width:0;display:flex;flex-direction:column;">
+          <div style="font-size:0.75rem;font-weight:600;color:#475569;text-align:center;margin-bottom:6px;height:18px;line-height:18px;">Shell Altitude Profile (0–70 km)</div>
+          <canvas id="chart-shells" style="width:100%;height:260px;display:block;"></canvas>
+        </div>
+        <div style="min-width:0;display:flex;flex-direction:column;">
+          <div style="font-size:0.75rem;font-weight:600;color:#475569;text-align:center;margin-bottom:6px;height:18px;line-height:18px;">Instantaneous Beam Breakdown</div>
+          <canvas id="chart-breakdown" style="width:100%;height:260px;display:block;"></canvas>
+        </div>
+      </div>
+    </div>
+</div>
+
+  <script src="event.js?v=3"></script>
+</body>
+</html>

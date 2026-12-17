@@ -472,6 +472,7 @@ pub struct TimestepRecord {
     pub theta_sun_rad: f64,
     pub phi_unatt: f64,
     pub phi_blocked: f64,
+    pub phi_terrain: f64,
     pub phi_atm: f64,
     pub shell_phi: [f32; N_SHELLS],
     pub shell_slant_km: [f32; N_SHELLS],
@@ -527,6 +528,7 @@ fn evaluate_timestep(
 
     let mut phi_unatt = 0.0;
     let mut phi_blocked = 0.0;
+    let mut phi_terrain = 0.0;
     let mut phi_atm = 0.0;
     let mut shell_phi = [0.0_f64; N_SHELLS];
     let mut shell_slant_km = [0.0_f64; N_SHELLS];
@@ -572,6 +574,7 @@ fn evaluate_timestep(
                 1e-2,
             );
             if dh_clear < 0.0 {
+                phi_terrain += w;
                 phi_blocked += w;
                 continue;
             }
@@ -615,150 +618,75 @@ fn evaluate_timestep(
     }
 
     // ========================================================================
-    // SECTION 1.5: CONTINUOUS CYCLIC 2D GROUND FOOTPRINT dG(t) & P_geom(t)
+    // SECTION 1.5: TRUE 2D GROUND FOOTPRINT dG(t) VIA LOCAL-FRAME CONVEX HULL
     // ========================================================================
-    let mut raw_pts: Vec<(f64, f64)> = Vec::with_capacity(N_POLY_PTS * 2);
+    let (tp_lat, tp_lon, _) = ecef_to_wgs84(tod_to_ecef(r_tp, t));
+    let (s_la, c_la) = tp_lat.sin_cos();
+    let (s_lo, c_lo) = tp_lon.sin_cos();
+    let u_up = Vector3::new(c_la * c_lo, c_la * s_lo, s_la);
+    let u_east = Vector3::new(-s_lo, c_lo, 0.0);
+    let u_north = u_up.cross(&u_east);
+
+    let mut raw_pts: Vec<(f64, f64)> = Vec::with_capacity(N_POLY_PTS);
 
     if !active_bundle.is_empty() {
-        let mut xi_min_val = f64::INFINITY;
-        let mut xi_max_val = f64::NEG_INFINITY;
+        const N_CHORD_SAMPLES: usize = 9;
+        let mut pts_2d: Vec<(f64, f64)> = Vec::with_capacity(active_bundle.len() * N_CHORD_SAMPLES);
+
         for ar in &active_bundle {
-            if ar.xi < xi_min_val { xi_min_val = ar.xi; }
-            if ar.xi > xi_max_val { xi_max_val = ar.xi; }
-        }
-
-        if (xi_max_val - xi_min_val) > 1e-4 {
-            const N_ARC_SAMPLES: usize = 36;
-            let mut top_arc: Vec<(Vector3<f64>, f64, f64)> = Vec::with_capacity(N_ARC_SAMPLES + 1);
-            let mut bot_arc: Vec<(Vector3<f64>, f64, f64)> = Vec::with_capacity(N_ARC_SAMPLES + 1);
-
-            let eval_hmin = |xi_v: f64, eta_v: f64| -> (Vector3<f64>, f64) {
-                let u_r = (u_ecef + theta_sun * (xi_v * e1_ecef + eta_v * e2_ecef)).normalize();
-                let (_, hm) = brent_min(|s| ecef_to_wgs84(r_s_ecef + s * u_r).2, s_near, s_far, 1e-3);
-                (u_r, hm)
-            };
-
-            for k in 0..=N_ARC_SAMPLES {
-                let frac = (k as f64) / (N_ARC_SAMPLES as f64);
-                let xi = xi_min_val + frac * (xi_max_val - xi_min_val);
-                let eta_lim = (1.0 - xi * xi).max(0.0).sqrt();
-
-                // Find an interior active seed eta_mid on this vertical slice
-                let mut seed_eta: Option<f64> = None;
-                let mut best_dxi = f64::INFINITY;
-                for ar in &active_bundle {
-                    let dxi = (ar.xi - xi).abs();
-                    if dxi < best_dxi && ar.eta.abs() <= eta_lim {
-                        best_dxi = dxi;
-                        seed_eta = Some(ar.eta);
-                    }
-                }
-
-                let eta_mid = match seed_eta {
-                    Some(em) => {
-                        let (_, hm) = eval_hmin(xi, em);
-                        if (0.0..H_ATM).contains(&hm) { em } else { continue; }
-                    }
-                    None => continue,
-                };
-
-                // Bisect upward for upper boundary (h_min = H_ATM or eta = +eta_lim)
-                let mut lo_t = eta_mid;
-                let mut hi_t = eta_lim;
-                let (_, hm_hit) = eval_hmin(xi, hi_t);
-                let eta_t = if hm_hit < H_ATM {
-                    hi_t
-                } else {
-                    for _ in 0..14 {
-                        let mid = 0.5 * (lo_t + hi_t);
-                        let (_, hm) = eval_hmin(xi, mid);
-                        if hm < H_ATM { lo_t = mid; } else { hi_t = mid; }
-                    }
-                    lo_t
-                };
-
-                // Bisect downward for lower boundary (h_min = 0 km or eta = -eta_lim)
-                let mut lo_b = -eta_lim;
-                let mut hi_b = eta_mid;
-                let (_, hm_lob) = eval_hmin(xi, lo_b);
-                let eta_b = if hm_lob >= 0.0 {
-                    lo_b
-                } else {
-                    for _ in 0..14 {
-                        let mid = 0.5 * (lo_b + hi_b);
-                        let (_, hm) = eval_hmin(xi, mid);
-                        if hm >= 0.0 { hi_b = mid; } else { lo_b = mid; }
-                    }
-                    hi_b
-                };
-
-                let u_top = (u_ecef + theta_sun * (xi * e1_ecef + eta_t * e2_ecef)).normalize();
-                let u_bot = (u_ecef + theta_sun * (xi * e1_ecef + eta_b * e2_ecef)).normalize();
-
-                if let (Some((so_t, si_t)), Some((so_b, si_b))) = (
-                    ellipsoid_chord_roots(r_s_ecef, u_top, H_ATM),
-                    ellipsoid_chord_roots(r_s_ecef, u_bot, H_ATM),
-                ) {
-                    top_arc.push((u_top, so_t, si_t));
-                    bot_arc.push((u_bot, so_b, si_b));
-                }
-            }
-
-            if top_arc.len() >= 2 {
-                // 1. Gamma_out(t): left (xi_-) -> right (xi_+) along upper exit face (Eq. 1.46)
-                for &(u_ray, s_out, _) in &top_arc {
-                    let (lat, lon, _) = ecef_to_wgs84(r_s_ecef + s_out * u_ray);
-                    raw_pts.push((lat, lon));
-                }
-
-                // 2. Gamma_right(t): exit -> entry along rightmost cross-track ray (xi_+, eta_+)
-                let (u_rt, so_rt, _) = *top_arc.last().unwrap();
-                let (u_rb, _, si_rb) = *bot_arc.last().unwrap();
-                const N_LAT_STEPS: usize = 24;
-                for j in 1..=N_LAT_STEPS {
-                    let frac = (j as f64) / (N_LAT_STEPS as f64);
-                    let s = so_rt + frac * (si_rb - so_rt);
-                    let u_blend = ((1.0 - frac) * u_rt + frac * u_rb).normalize();
-                    let (lat, lon, _) = ecef_to_wgs84(r_s_ecef + s * u_blend);
-                    raw_pts.push((lat, lon));
-                }
-
-                // 3. Gamma_in(t): right (xi_+) -> left (xi_-) along lower entry face (Eq. 1.47)
-                for &(u_ray, _, s_in) in bot_arc.iter().rev().skip(1) {
-                    let (lat, lon, _) = ecef_to_wgs84(r_s_ecef + s_in * u_ray);
-                    raw_pts.push((lat, lon));
-                }
-
-                // 4. Gamma_left(t): entry -> exit along leftmost cross-track ray (xi_-, eta_-)
-                let (u_lb, _, si_lb) = *bot_arc.first().unwrap();
-                let (u_lt, so_lt, _) = *top_arc.first().unwrap();
-                for j in 1..N_LAT_STEPS {
-                    let frac = (j as f64) / (N_LAT_STEPS as f64);
-                    let s = si_lb + frac * (so_lt - si_lb);
-                    let u_blend = ((1.0 - frac) * u_lb + frac * u_lt).normalize();
-                    let (lat, lon, _) = ecef_to_wgs84(r_s_ecef + s * u_blend);
-                    raw_pts.push((lat, lon));
-                }
-            }
-        }
-
-        if raw_pts.is_empty() {
-            let ar = active_bundle[0];
-            for j in 0..32 {
-                let s = ar.s_out_70 + (j as f64 / 32.0) * (ar.s_in_70 - ar.s_out_70);
+            for j in 0..N_CHORD_SAMPLES {
+                let frac = (j as f64) / ((N_CHORD_SAMPLES - 1) as f64);
+                let s = ar.s_out_70 + frac * (ar.s_in_70 - ar.s_out_70);
                 let (lat, lon, _) = ecef_to_wgs84(r_s_ecef + s * ar.u_ray);
-                raw_pts.push((lat, lon));
+                let p_hat = unit_sphere_vec(lat, lon);
+                let d_vec = p_hat - u_up;
+                pts_2d.push((d_vec.dot(&u_east) * WGS84_A, d_vec.dot(&u_north) * WGS84_A));
             }
+        }
+
+        // Andrew's Monotone Chain 2D Convex Hull (guaranteed simple CCW loop)
+        pts_2d.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap()
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap())
+        });
+        pts_2d.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6);
+
+        let cross = |o: (f64, f64), a: (f64, f64), b: (f64, f64)| -> f64 {
+            (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+        };
+
+        let mut hull: Vec<(f64, f64)> = Vec::with_capacity(pts_2d.len() * 2);
+        for &pt in &pts_2d {
+            while hull.len() >= 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], pt) <= 0.0 {
+                hull.pop();
+            }
+            hull.push(pt);
+        }
+        let lower_len = hull.len();
+        for &pt in pts_2d.iter().rev().skip(1) {
+            while hull.len() > lower_len
+                && cross(hull[hull.len() - 2], hull[hull.len() - 1], pt) <= 0.0
+            {
+                hull.pop();
+            }
+            hull.push(pt);
+        }
+        hull.pop();
+
+        for (xe, yn) in hull {
+            let p_vec = (u_up + (xe / WGS84_A) * u_east + (yn / WGS84_A) * u_north).normalize();
+            let lat = p_vec.z.atan2((p_vec.x * p_vec.x + p_vec.y * p_vec.y).sqrt());
+            let lon = p_vec.y.atan2(p_vec.x);
+            raw_pts.push((lat, lon));
         }
     }
 
     if raw_pts.is_empty() {
-        let (lat, lon, _) = ecef_to_wgs84(tod_to_ecef(r_tp, t));
-        raw_pts.push((lat, lon));
+        raw_pts.push((tp_lat, tp_lon));
     }
 
-    // Resample closed perimeter dG(t) uniformly in cumulative surface arc-length l
-    // into N_POLY_PTS = 128 points so Composite Simpson's 1/3 Rule has uniform dl
+    // Resample closed perimeter dG(t) uniformly in cumulative surface arc-length
     let mut poly_lat = [0.0_f32; N_POLY_PTS];
     let mut poly_lon = [0.0_f32; N_POLY_PTS];
     let n_raw = raw_pts.len();
@@ -787,10 +715,8 @@ fn evaluate_timestep(
                 let u0 = unit_sphere_vec(raw_pts[seg_idx].0, raw_pts[seg_idx].1);
                 let u1 = unit_sphere_vec(raw_pts[(seg_idx + 1) % n_raw].0, raw_pts[(seg_idx + 1) % n_raw].1);
                 let u_interp = ((1.0 - alpha) * u0 + alpha * u1).normalize();
-                let lat_i = u_interp.z.atan2((u_interp.x * u_interp.x + u_interp.y * u_interp.y).sqrt());
-                let lon_i = u_interp.y.atan2(u_interp.x);
-                poly_lat[k] = lat_i.to_degrees() as f32;
-                poly_lon[k] = lon_i.to_degrees() as f32;
+                poly_lat[k] = u_interp.z.atan2((u_interp.x * u_interp.x + u_interp.y * u_interp.y).sqrt()).to_degrees() as f32;
+                poly_lon[k] = u_interp.y.atan2(u_interp.x).to_degrees() as f32;
             }
         } else {
             for k in 0..N_POLY_PTS {
@@ -842,6 +768,7 @@ fn evaluate_timestep(
         theta_sun_rad: theta_sun,
         phi_unatt,
         phi_blocked,
+        phi_terrain,
         phi_atm,
         shell_phi: shell_phi_f32,
         shell_slant_km: shell_slant_f32,
@@ -928,6 +855,7 @@ struct WebStepDetail {
     th_sun: f64,
     p_unatt: f64,
     p_block: f64,
+    phi_terrain: f64,
     p_atm: f64,
     c_lat: f64,
     c_lon: f64,
@@ -1001,6 +929,7 @@ fn main() -> Result<()> {
     file.add_variable::<f64>("theta_sun_rad", &["step"])?;
     file.add_variable::<f64>("phi_unatt", &["step"])?;
     file.add_variable::<f64>("phi_blocked", &["step"])?;
+    file.add_variable::<f64>("phi_terrain", &["step"])?;
     file.add_variable::<f64>("phi_atm", &["step"])?;
     file.add_variable::<f64>("centroid_lat_deg", &["step"])?;
     file.add_variable::<f64>("centroid_lon_deg", &["step"])?;
@@ -1045,6 +974,7 @@ fn main() -> Result<()> {
         let mut b_th = Vec::with_capacity(batch_step_count);
         let mut b_punatt = Vec::with_capacity(batch_step_count);
         let mut b_pblock = Vec::with_capacity(batch_step_count);
+        let mut b_pterrain = Vec::with_capacity(batch_step_count);
         let mut b_patm = Vec::with_capacity(batch_step_count);
         let mut b_clat = Vec::with_capacity(batch_step_count);
         let mut b_clon = Vec::with_capacity(batch_step_count);
@@ -1064,6 +994,7 @@ fn main() -> Result<()> {
                 b_th.push(st.theta_sun_rad);
                 b_punatt.push(st.phi_unatt);
                 b_pblock.push(st.phi_blocked);
+                b_pterrain.push(st.phi_terrain);
                 b_patm.push(st.phi_atm);
                 b_clat.push(st.centroid_lat_deg);
                 b_clon.push(st.centroid_lon_deg);
@@ -1112,6 +1043,7 @@ fn main() -> Result<()> {
                     th_sun: s.theta_sun_rad,
                     p_unatt: (s.phi_unatt * 1e5).round() / 1e5,
                     p_block: (s.phi_blocked * 1e5).round() / 1e5,
+                    phi_terrain: (s.phi_terrain * 1e5).round() / 1e5,
                     p_atm: (s.phi_atm * 1e5).round() / 1e5,
                     c_lat: (s.centroid_lat_deg * 1e4).round() / 1e4,
                     c_lon: (s.centroid_lon_deg * 1e4).round() / 1e4,
@@ -1142,6 +1074,7 @@ fn main() -> Result<()> {
         file.variable_mut("theta_sun_rad").unwrap().put_values(&b_th, s_range.clone())?;
         file.variable_mut("phi_unatt").unwrap().put_values(&b_punatt, s_range.clone())?;
         file.variable_mut("phi_blocked").unwrap().put_values(&b_pblock, s_range.clone())?;
+        file.variable_mut("phi_terrain").unwrap().put_values(&b_pterrain, s_range.clone())?;
         file.variable_mut("phi_atm").unwrap().put_values(&b_patm, s_range.clone())?;
         file.variable_mut("centroid_lat_deg").unwrap().put_values(&b_clat, s_range.clone())?;
         file.variable_mut("centroid_lon_deg").unwrap().put_values(&b_clon, s_range.clone())?;
