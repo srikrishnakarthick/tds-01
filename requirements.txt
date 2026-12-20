@@ -1,2 +1,8 @@
+# Fill in/trim based on the grep output above
 numpy>=1.24
 netCDF4>=1.6
+pandas>=2.0
+scipy>=1.10
+openpyxl>=3.1
+xlrd>=2.0
+requests>=2.31
