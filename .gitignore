@@ -4,3 +4,14 @@ target/
 *.grd
 *.tif
 __pycache__/
+
+# Python bytecode & local caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local Rust build artifacts & large binary/NetCDF files
+target/
+*.bin
+*.nc
+scripts/verify_outputs.py

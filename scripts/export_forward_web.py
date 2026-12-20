@@ -1,3 +1,7 @@
+import os, sys
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+os.chdir(_ROOT)
 from angular_response import eval_g_alpha
 import os, json, glob
 import numpy as np
