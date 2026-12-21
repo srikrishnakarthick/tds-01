@@ -188,6 +188,7 @@
       </div>
       <div id="map-legend" class="legend-overlay" style="background:rgba(255,255,255,0.92);color:#1e293b;border:1px solid #cbd5e1;box-shadow:0 2px 8px rgba(15,23,42,0.12);transition:top 0.15s,bottom 0.15s,left 0.15s,right 0.15s;">
         <div class="legend-row"><span class="dot" style="background:#f97316;"></span> Attenuated Atmospheric Footprint (0–70 km)</div>
+        <div class="legend-row"><span class="dot" style="background:#c2410c;"></span> 3D Convex-Hull Boundary (s.poly)</div>
         <div class="legend-row"><span class="dot" style="background:#facc15;"></span> Unattenuated Light Footprint (&gt;70 km)</div>
         <div class="legend-row"><span class="dot" style="background:#38bdf8;"></span> Sub-Satellite Point</div>
         <div class="legend-row"><span style="display:inline-block;width:10px;text-align:center;font-weight:700;color:#0f172a;line-height:1;">+</span> Central Tangent Point</div>
@@ -242,10 +243,20 @@
         <canvas id="fwd-ihu-canvas" style="width:100%; height:240px; display:block;"></canvas>
       </div>
     </div>
+    <div style="display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px; padding:0 14px 14px;">
+      <div>
+        <div style="font-size:0.8rem; font-weight:600; color:#334155; margin-bottom:6px; text-align:center;">3D Voxel O<sub>3</sub> VMR (ppm)</div>
+        <canvas id="fwd-o3-vmr-canvas" style="width:100%; height:220px; display:block;"></canvas>
+      </div>
+      <div>
+        <div style="font-size:0.8rem; font-weight:600; color:#334155; margin-bottom:6px; text-align:center;">3D Voxel O<sub>3</sub> Number Density (&times;10<sup>12</sup> cm<sup>-3</sup>)</div>
+        <canvas id="fwd-o3-nd-canvas" style="width:100%; height:220px; display:block;"></canvas>
+      </div>
+    </div>
   </section>
 
 
-  <script src="event.js?v=7"></script>
-  <script src="forward_panel.js?v=11"></script>
+  <script src="event.js?v=19"></script>
+  <script src="forward_panel.js?v=19"></script>
 </body>
 </html>

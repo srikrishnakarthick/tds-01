@@ -12,7 +12,11 @@ use std::io::{BufRead, BufReader, Read};
 const EPH_PATH: &str = "/mnt/c/Users/Kishore Karthick/Downloads/FINAL_STK_eph.e";
 const SOLAR_BIN_PATH: &str = "solar_de440.bin";
 const RELIEF_BIN_PATH: &str = "relief_etopo2022_egm2008.bin";
-const OUTPUT_NC_PATH: &str = "tds01_occultations.nc";
+const OUTPUT_NC_PATH: &str = "tds01_occultations_3d.nc";
+const GEOS_DLAT: f64 = 0.25;
+const GEOS_DLON: f64 = 0.25;
+const GEOS_NLAT: usize = 721;
+const GEOS_NLON: usize = 1440;
 
 const WGS84_A: f64 = 6378.137;
 const WGS84_F: f64 = 1.0 / 298.257223563;
@@ -28,7 +32,7 @@ const L_MAX: f64 = 947.4998680738694; // sqrt((a + 70)^2 - a^2)
 const DT_STEP: f64 = 0.300;           // 300 ms sampling cadence for NetCDF4
 const WEB_STRIDE: usize = 5;          // 1.5 s cadence for compact GitHub Pages JSON
 const N_POLY_PTS: usize = 128;        // Footprint boundary polygon points
-const BATCH_SIZE: usize = 16;         // Stream 16 events/batch to cap RAM < 250 MB
+const BATCH_SIZE: usize = 1;         // Stream 16 events/batch to cap RAM < 250 MB
 
 // ============================================================================
 // 1. NATURAL CUBIC SPLINE INTERPOLATION & THOMAS ALGORITHM
@@ -462,6 +466,128 @@ impl ReliefGrid {
 // ============================================================================
 // 6. INSTANTANEOUS SHELL SLANT PATHS, 2D FOOTPRINT & CENTROID EVALUATION
 // ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+pub struct VoxelSeg {
+    pub lat_idx: u16,
+    pub lon_idx: u16,
+    pub shell_idx: u8,
+    pub ds_km: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveRayRecord {
+    pub xi: f32,
+    pub eta: f32,
+    pub weight: f32,
+    pub h_min_km: f32,
+    pub s_out_km: f32,
+    pub s_in_km: f32,
+    pub segs: Vec<VoxelSeg>,
+}
+
+#[inline]
+fn lat_to_geos_idx(lat_deg: f64) -> u16 {
+    (((lat_deg + 90.0) / GEOS_DLAT).round() as isize).clamp(0, (GEOS_NLAT - 1) as isize) as u16
+}
+
+#[inline]
+fn lon_to_geos_idx(lon_deg: f64) -> u16 {
+    let wrapped = (lon_deg + 180.0).rem_euclid(360.0);
+    ((wrapped / GEOS_DLON).round() as isize).clamp(0, (GEOS_NLON - 1) as isize) as u16
+}
+
+fn trace_ray_voxel_segments(
+    r_s_ecef: Vector3<f64>,
+    u_ecef: Vector3<f64>,
+    s_out_70: f64,
+    s_in_70: f64,
+    shell_roots: &[(f64, f64); N_SHELLS],
+) -> Vec<VoxelSeg> {
+    if !(s_in_70 > s_out_70 && s_out_70.is_finite() && s_in_70.is_finite()) {
+        return Vec::new();
+    }
+    let mut breaks: Vec<f64> = Vec::with_capacity(2 + N_SHELLS * 2 + 128);
+    breaks.push(s_out_70);
+    breaks.push(s_in_70);
+    for &(so, si) in shell_roots {
+        if so.is_finite() && so > s_out_70 && so < s_in_70 {
+            breaks.push(so);
+        }
+        if si.is_finite() && si > s_out_70 && si < s_in_70 {
+            breaks.push(si);
+        }
+    }
+
+    // Sample candidate grid-boundary crossings along [s_out_70, s_in_70] at ~2.5 km spacing
+    // and refine each sign/cell transition with bisection so all traversed voxels are captured.
+    let chord_len = s_in_70 - s_out_70;
+    let n_probe = ((chord_len / 2.5).ceil() as usize).clamp(16, 1024);
+    let mut prev_s = s_out_70;
+    let (prev_la, prev_lo, _) = ecef_to_wgs84(r_s_ecef + prev_s * u_ecef);
+    let mut prev_li = lat_to_geos_idx(prev_la.to_degrees());
+    let mut prev_oi = lon_to_geos_idx(prev_lo.to_degrees());
+
+    for k in 1..=n_probe {
+        let cur_s = s_out_70 + (k as f64) * chord_len / (n_probe as f64);
+        let (cur_la, cur_lo, _) = ecef_to_wgs84(r_s_ecef + cur_s * u_ecef);
+        let cur_li = lat_to_geos_idx(cur_la.to_degrees());
+        let cur_oi = lon_to_geos_idx(cur_lo.to_degrees());
+        if cur_li != prev_li || cur_oi != prev_oi {
+            let mut a = prev_s;
+            let mut b = cur_s;
+            let (la_a, lo_a, _) = ecef_to_wgs84(r_s_ecef + a * u_ecef);
+            let li_a = lat_to_geos_idx(la_a.to_degrees());
+            let oi_a = lon_to_geos_idx(lo_a.to_degrees());
+            for _ in 0..10 {
+                let mid = 0.5 * (a + b);
+                let (la_m, lo_m, _) = ecef_to_wgs84(r_s_ecef + mid * u_ecef);
+                if lat_to_geos_idx(la_m.to_degrees()) == li_a && lon_to_geos_idx(lo_m.to_degrees()) == oi_a {
+                    a = mid;
+                } else {
+                    b = mid;
+                }
+            }
+            breaks.push(0.5 * (a + b));
+        }
+        prev_s = cur_s;
+        prev_li = cur_li;
+        prev_oi = cur_oi;
+    }
+
+    breaks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+
+    let mut segs: Vec<VoxelSeg> = Vec::with_capacity(breaks.len().saturating_sub(1));
+    for w in breaks.windows(2) {
+        let ds = w[1] - w[0];
+        if ds <= 1e-6 {
+            continue;
+        }
+        let s_mid = 0.5 * (w[0] + w[1]);
+        let (lat_rad, lon_rad, h_km) = ecef_to_wgs84(r_s_ecef + s_mid * u_ecef);
+        if !(0.0..H_ATM).contains(&h_km) {
+            continue;
+        }
+        let sh = (h_km.floor() as usize).min(N_SHELLS - 1) as u8;
+        let li = lat_to_geos_idx(lat_rad.to_degrees());
+        let oi = lon_to_geos_idx(lon_rad.to_degrees());
+        if let Some(last) = segs.last_mut() {
+            if last.lat_idx == li && last.lon_idx == oi && last.shell_idx == sh {
+                last.ds_km += ds as f32;
+                continue;
+            }
+        }
+        segs.push(VoxelSeg {
+            lat_idx: li,
+            lon_idx: oi,
+            shell_idx: sh,
+            ds_km: ds as f32,
+        });
+    }
+    segs
+}
+
 pub struct TimestepRecord {
     pub time_sec: f64,
     pub r_s_tod: [f64; 3],
@@ -480,6 +606,7 @@ pub struct TimestepRecord {
     pub centroid_lon_deg: f64,
     pub poly_lat_deg: [f32; N_POLY_PTS],
     pub poly_lon_deg: [f32; N_POLY_PTS],
+    pub active_rays: Vec<ActiveRayRecord>,
 }
 
 #[inline]
@@ -535,6 +662,7 @@ fn evaluate_timestep(
 
     // Active ray bundle B_active(t) (Eq. 1.43)
     #[derive(Clone, Copy)]
+    #[allow(dead_code)]
     struct ActiveRay {
         xi: f64,
         eta: f64,
@@ -543,6 +671,7 @@ fn evaluate_timestep(
         s_in_70: f64,
     }
     let mut active_bundle: Vec<ActiveRay> = Vec::with_capacity(quad.nodes.len());
+    let mut active_ray_records: Vec<ActiveRayRecord> = Vec::with_capacity(quad.nodes.len());
 
     for &(xi, eta, w) in &quad.nodes {
         let dir = u_ecef + theta_sun * (xi * e1_ecef + eta * e2_ecef);
@@ -594,12 +723,14 @@ fn evaluate_timestep(
         phi_atm += w;
 
         let mut chord_len = [0.0; N_SHELLS + 1];
+        let mut shell_roots = [(f64::NAN, f64::NAN); N_SHELLS];
         let mut s_out_70 = s_near;
         let mut s_in_70 = s_far;
         for m in 1..=N_SHELLS {
             let h_m = m as f64;
             if h_min < h_m {
                 if let Some((s_out, s_in)) = ellipsoid_chord_roots(r_s_ecef, u_ray, h_m) {
+                    shell_roots[m - 1] = (s_out, s_in);
                     chord_len[m] = (s_in - s_out).max(0.0);
                     if m == N_SHELLS {
                         s_out_70 = s_out;
@@ -615,6 +746,17 @@ fn evaluate_timestep(
             u_ray,
             s_out_70,
             s_in_70,
+        });
+
+        let segs = trace_ray_voxel_segments(r_s_ecef, u_ray, s_out_70, s_in_70, &shell_roots);
+        active_ray_records.push(ActiveRayRecord {
+            xi: xi as f32,
+            eta: eta as f32,
+            weight: w as f32,
+            h_min_km: h_min as f32,
+            s_out_km: s_out_70 as f32,
+            s_in_km: s_in_70 as f32,
+            segs,
         });
 
         for m in 1..=N_SHELLS {
@@ -786,6 +928,7 @@ fn evaluate_timestep(
         centroid_lon_deg: c_lon,
         poly_lat_deg: poly_lat,
         poly_lon_deg: poly_lon,
+        active_rays: active_ray_records,
     }
 }
 
@@ -887,7 +1030,23 @@ fn main() -> Result<()> {
     drop(sun_pos);
 
     println!("3. Detecting & classifying occultation boundaries via Brent's algorithm...");
-    let windows = detect_occultation_windows(&sc_spline, &sun_spline, times[0], *times.last().unwrap());
+    let mut windows = detect_occultation_windows(&sc_spline, &sun_spline, times[0], *times.last().unwrap());
+    let mut is_subset = false;
+    if let Ok(list) = std::env::var("TDS01_EVENTS") {
+        let keep: std::collections::HashSet<usize> = list
+            .split(',')
+            .filter_map(|x| x.trim().parse::<usize>().ok())
+            .collect();
+        if !keep.is_empty() {
+            windows.retain(|w| keep.contains(&w.event_id));
+            is_subset = true;
+        }
+    } else if let Ok(n) = std::env::var("TDS01_MAX_EVENTS") {
+        if let Ok(lim) = n.parse::<usize>() {
+            windows.truncate(lim.min(windows.len()));
+            is_subset = true;
+        }
+    }
     println!("   Found {} occultation events.", windows.len());
 
     let mut ev_id = Vec::with_capacity(windows.len());
@@ -919,6 +1078,8 @@ fn main() -> Result<()> {
 
     file.add_dimension("event", windows.len())?;
     file.add_dimension("step", total_steps)?;
+    file.add_dimension("ray", 0)?;
+    file.add_dimension("seg", 0)?;
     file.add_dimension("shell", N_SHELLS)?;
     file.add_dimension("poly_pt", N_POLY_PTS)?;
     file.add_dimension("xyz", 3)?;
@@ -941,6 +1102,8 @@ fn main() -> Result<()> {
     file.add_variable::<f64>("phi_blocked", &["step"])?;
     file.add_variable::<f64>("phi_terrain", &["step"])?;
     file.add_variable::<f64>("phi_atm", &["step"])?;
+    file.add_variable::<u64>("ray_offset", &["step"])?;
+    file.add_variable::<u64>("ray_count", &["step"])?;
     file.add_variable::<f64>("centroid_lat_deg", &["step"])?;
     file.add_variable::<f64>("centroid_lon_deg", &["step"])?;
     file.add_variable::<f64>("r_s_tod_km", &["step", "xyz"])?;
@@ -950,10 +1113,24 @@ fn main() -> Result<()> {
     file.add_variable::<f32>("shell_slant_km", &["step", "shell"])?;
     file.add_variable::<f32>("footprint_lat_deg", &["step", "poly_pt"])?;
     file.add_variable::<f32>("footprint_lon_deg", &["step", "poly_pt"])?;
+    file.add_variable::<f32>("ray_xi", &["ray"])?;
+    file.add_variable::<f32>("ray_eta", &["ray"])?;
+    file.add_variable::<f32>("ray_weight", &["ray"])?;
+    file.add_variable::<f32>("ray_h_min_km", &["ray"])?;
+    file.add_variable::<f32>("ray_s_out_km", &["ray"])?;
+    file.add_variable::<f32>("ray_s_in_km", &["ray"])?;
+    file.add_variable::<u64>("seg_offset", &["ray"])?;
+    file.add_variable::<u64>("seg_count", &["ray"])?;
+    file.add_variable::<u16>("seg_lat_idx", &["seg"])?;
+    file.add_variable::<u16>("seg_lon_idx", &["seg"])?;
+    file.add_variable::<u8>("seg_shell_idx", &["seg"])?;
+    file.add_variable::<f32>("seg_ds_km", &["seg"])?;
 
     let quad = PolarQuadGrid::new(24, 48); // 1,152 rays/step
     fs::create_dir_all("web_data/events")?;
     let mut index_items = Vec::with_capacity(windows.len());
+    let mut global_ray_cursor: u64 = 0;
+    let mut global_seg_cursor: u64 = 0;
 
     println!(
         "5. Streaming evaluation in batches of {} events across {} CPU threads...",
@@ -961,43 +1138,88 @@ fn main() -> Result<()> {
         rayon::current_num_threads()
     );
 
-    for (batch_idx, chunk) in windows.chunks(BATCH_SIZE).enumerate() {
-        let batch_results: Vec<Vec<TimestepRecord>> = chunk
-            .par_iter()
-            .map(|w| {
-                let n_steps = ((w.t_end - w.t_start) / DT_STEP).ceil() as usize + 1;
-                (0..n_steps)
-                    .map(|j| {
-                        let t = (w.t_start + (j as f64) * DT_STEP).min(w.t_end);
-                        evaluate_timestep(t, &sc_spline, &sun_spline, &quad, &relief)
-                    })
-                    .collect()
-            })
-            .collect();
+    const STEP_CHUNK: usize = 64;
+    for (ev_idx, w) in windows.iter().enumerate() {
+        let ev_start_step = ev_offset[ev_idx] as usize;
+        let n_steps = ev_count[ev_idx] as usize;
+        let regime_str = match w.regime {
+            0 => "Ingress",
+            1 => "Egress",
+            _ => "Grazing",
+        };
+        let mut min_h = f64::INFINITY;
+        let mut sum_rs = 0.0_f64;
+        let mut track: Vec<[f64; 2]> = Vec::new();
+        let mut web_steps: Vec<WebStepDetail> = Vec::new();
 
-        let batch_start_step = ev_offset[batch_idx * BATCH_SIZE] as usize;
-        let batch_step_count: usize = batch_results.iter().map(|v| v.len()).sum();
+        for chunk_start in (0..n_steps).step_by(STEP_CHUNK) {
+            let chunk_end = (chunk_start + STEP_CHUNK).min(n_steps);
+            let steps: Vec<TimestepRecord> = (chunk_start..chunk_end)
+                .into_par_iter()
+                .map(|j| {
+                    let t = (w.t_start + (j as f64) * DT_STEP).min(w.t_end);
+                    evaluate_timestep(t, &sc_spline, &sun_spline, &quad, &relief)
+                })
+                .collect();
 
-        let mut b_time = Vec::with_capacity(batch_step_count);
-        let mut b_htp = Vec::with_capacity(batch_step_count);
-        let mut b_stp = Vec::with_capacity(batch_step_count);
-        let mut b_th = Vec::with_capacity(batch_step_count);
-        let mut b_punatt = Vec::with_capacity(batch_step_count);
-        let mut b_pblock = Vec::with_capacity(batch_step_count);
-        let mut b_pterrain = Vec::with_capacity(batch_step_count);
-        let mut b_patm = Vec::with_capacity(batch_step_count);
-        let mut b_clat = Vec::with_capacity(batch_step_count);
-        let mut b_clon = Vec::with_capacity(batch_step_count);
-        let mut b_rs = Vec::with_capacity(batch_step_count * 3);
-        let mut b_rsun = Vec::with_capacity(batch_step_count * 3);
-        let mut b_rtp = Vec::with_capacity(batch_step_count * 3);
-        let mut b_sphi = Vec::with_capacity(batch_step_count * N_SHELLS);
-        let mut b_sds = Vec::with_capacity(batch_step_count * N_SHELLS);
-        let mut b_plat = Vec::with_capacity(batch_step_count * N_POLY_PTS);
-        let mut b_plon = Vec::with_capacity(batch_step_count * N_POLY_PTS);
+            let c_len = steps.len();
+            let mut b_time = Vec::with_capacity(c_len);
+            let mut b_htp = Vec::with_capacity(c_len);
+            let mut b_stp = Vec::with_capacity(c_len);
+            let mut b_th = Vec::with_capacity(c_len);
+            let mut b_punatt = Vec::with_capacity(c_len);
+            let mut b_pblock = Vec::with_capacity(c_len);
+            let mut b_pterrain = Vec::with_capacity(c_len);
+            let mut b_patm = Vec::with_capacity(c_len);
+            let mut b_clat = Vec::with_capacity(c_len);
+            let mut b_clon = Vec::with_capacity(c_len);
+            let mut b_rs = Vec::with_capacity(c_len * 3);
+            let mut b_rsun = Vec::with_capacity(c_len * 3);
+            let mut b_rtp = Vec::with_capacity(c_len * 3);
+            let mut b_sphi = Vec::with_capacity(c_len * N_SHELLS);
+            let mut b_sds = Vec::with_capacity(c_len * N_SHELLS);
+            let mut b_plat = Vec::with_capacity(c_len * N_POLY_PTS);
+            let mut b_plon = Vec::with_capacity(c_len * N_POLY_PTS);
+            let mut b_ray_off = Vec::with_capacity(c_len);
+            let mut b_ray_cnt = Vec::with_capacity(c_len);
+            let mut b_rxi = Vec::new();
+            let mut b_reta = Vec::new();
+            let mut b_rw = Vec::new();
+            let mut b_rhmin = Vec::new();
+            let mut b_rsout = Vec::new();
+            let mut b_rsin = Vec::new();
+            let mut b_seg_off = Vec::new();
+            let mut b_seg_cnt = Vec::new();
+            let mut b_slat = Vec::new();
+            let mut b_slon = Vec::new();
+            let mut b_ssh = Vec::new();
+            let mut b_sds_seg = Vec::new();
 
-        for (w, steps) in chunk.iter().zip(batch_results.iter()) {
-            for st in steps {
+            for (local_i, st) in steps.iter().enumerate() {
+                let global_j = chunk_start + local_i;
+                if st.h_tp_km < min_h { min_h = st.h_tp_km; }
+                sum_rs += Vector3::from(st.r_s_tod).norm();
+                if global_j % WEB_STRIDE == 0 {
+                    track.push([(st.centroid_lat_deg * 1e4).round() / 1e4, (st.centroid_lon_deg * 1e4).round() / 1e4]);
+                    web_steps.push(WebStepDetail {
+                        t: (st.time_sec * 1e3).round() / 1e3,
+                        r_s: st.r_s_tod,
+                        r_sun: st.r_sun_tod,
+                        h_tp: (st.h_tp_km * 1e3).round() / 1e3,
+                        s_tp: (st.s_tp_km * 1e2).round() / 1e2,
+                        th_sun: st.theta_sun_rad,
+                        p_unatt: (st.phi_unatt * 1e5).round() / 1e5,
+                        p_block: (st.phi_blocked * 1e5).round() / 1e5,
+                        phi_terrain: (st.phi_terrain * 1e5).round() / 1e5,
+                        p_atm: (st.phi_atm * 1e5).round() / 1e5,
+                        c_lat: (st.centroid_lat_deg * 1e4).round() / 1e4,
+                        c_lon: (st.centroid_lon_deg * 1e4).round() / 1e4,
+                        s_phi: st.shell_phi.to_vec(),
+                        s_ds: st.shell_slant_km.to_vec(),
+                        poly: (0..N_POLY_PTS).step_by(2).map(|p| [st.poly_lat_deg[p], st.poly_lon_deg[p]]).collect(),
+                    });
+                }
+
                 b_time.push(st.time_sec);
                 b_htp.push(st.h_tp_km);
                 b_stp.push(st.s_tp_km);
@@ -1015,95 +1237,99 @@ fn main() -> Result<()> {
                 b_sds.extend_from_slice(&st.shell_slant_km);
                 b_plat.extend_from_slice(&st.poly_lat_deg);
                 b_plon.extend_from_slice(&st.poly_lon_deg);
+
+                b_ray_off.push(global_ray_cursor);
+                b_ray_cnt.push(st.active_rays.len() as u64);
+                for ar in &st.active_rays {
+                    b_rxi.push(ar.xi);
+                    b_reta.push(ar.eta);
+                    b_rw.push(ar.weight);
+                    b_rhmin.push(ar.h_min_km);
+                    b_rsout.push(ar.s_out_km);
+                    b_rsin.push(ar.s_in_km);
+                    b_seg_off.push(global_seg_cursor);
+                    b_seg_cnt.push(ar.segs.len() as u64);
+                    for sg in &ar.segs {
+                        b_slat.push(sg.lat_idx);
+                        b_slon.push(sg.lon_idx);
+                        b_ssh.push(sg.shell_idx);
+                        b_sds_seg.push(sg.ds_km);
+                    }
+                    global_seg_cursor += ar.segs.len() as u64;
+                }
+                global_ray_cursor += st.active_rays.len() as u64;
             }
 
-            let regime_str = match w.regime {
-                0 => "Ingress",
-                1 => "Egress",
-                _ => "Grazing",
-            };
-            let min_h = steps.iter().map(|s| s.h_tp_km).fold(f64::INFINITY, f64::min);
-            let mean_rs = steps.iter().map(|s| Vector3::from(s.r_s_tod).norm()).sum::<f64>() / (steps.len() as f64);
-            let track: Vec<[f64; 2]> = steps
-                .iter()
-                .step_by(WEB_STRIDE)
-                .map(|s| [(s.centroid_lat_deg * 1e4).round() / 1e4, (s.centroid_lon_deg * 1e4).round() / 1e4])
-                .collect();
+            let s_range = (ev_start_step + chunk_start)..(ev_start_step + chunk_end);
+            file.variable_mut("time_sec").unwrap().put_values(&b_time, s_range.clone())?;
+            file.variable_mut("h_tp_km").unwrap().put_values(&b_htp, s_range.clone())?;
+            file.variable_mut("s_tp_km").unwrap().put_values(&b_stp, s_range.clone())?;
+            file.variable_mut("theta_sun_rad").unwrap().put_values(&b_th, s_range.clone())?;
+            file.variable_mut("phi_unatt").unwrap().put_values(&b_punatt, s_range.clone())?;
+            file.variable_mut("phi_blocked").unwrap().put_values(&b_pblock, s_range.clone())?;
+            file.variable_mut("phi_terrain").unwrap().put_values(&b_pterrain, s_range.clone())?;
+            file.variable_mut("phi_atm").unwrap().put_values(&b_patm, s_range.clone())?;
+            file.variable_mut("centroid_lat_deg").unwrap().put_values(&b_clat, s_range.clone())?;
+            file.variable_mut("centroid_lon_deg").unwrap().put_values(&b_clon, s_range.clone())?;
+            file.variable_mut("r_s_tod_km").unwrap().put_values(&b_rs, (s_range.clone(), ..))?;
+            file.variable_mut("r_sun_tod_km").unwrap().put_values(&b_rsun, (s_range.clone(), ..))?;
+            file.variable_mut("r_tp_tod_km").unwrap().put_values(&b_rtp, (s_range.clone(), ..))?;
+            file.variable_mut("shell_phi").unwrap().put_values(&b_sphi, (s_range.clone(), ..))?;
+            file.variable_mut("shell_slant_km").unwrap().put_values(&b_sds, (s_range.clone(), ..))?;
+            file.variable_mut("footprint_lat_deg").unwrap().put_values(&b_plat, (s_range.clone(), ..))?;
+            file.variable_mut("footprint_lon_deg").unwrap().put_values(&b_plon, (s_range.clone(), ..))?;
+            file.variable_mut("ray_offset").unwrap().put_values(&b_ray_off, s_range.clone())?;
+            file.variable_mut("ray_count").unwrap().put_values(&b_ray_cnt, s_range)?;
 
-            index_items.push(WebEventIndexItem {
-                event_id: w.event_id,
-                regime: regime_str,
-                t_start_sec: w.t_start,
-                t_end_sec: w.t_end,
-                duration_sec: w.t_end - w.t_start,
-                min_h_tp_km: (min_h * 1e3).round() / 1e3,
-                mean_r_s_km: (mean_rs * 1e2).round() / 1e2,
-                centroid_track: track,
-            });
+            let r_n = b_rw.len();
+            if r_n > 0 {
+                let r_start = (global_ray_cursor as usize) - r_n;
+                let r_range = r_start..(r_start + r_n);
+                file.variable_mut("ray_xi").unwrap().put_values(&b_rxi, r_range.clone())?;
+                file.variable_mut("ray_eta").unwrap().put_values(&b_reta, r_range.clone())?;
+                file.variable_mut("ray_weight").unwrap().put_values(&b_rw, r_range.clone())?;
+                file.variable_mut("ray_h_min_km").unwrap().put_values(&b_rhmin, r_range.clone())?;
+                file.variable_mut("ray_s_out_km").unwrap().put_values(&b_rsout, r_range.clone())?;
+                file.variable_mut("ray_s_in_km").unwrap().put_values(&b_rsin, r_range.clone())?;
+                file.variable_mut("seg_offset").unwrap().put_values(&b_seg_off, r_range.clone())?;
+                file.variable_mut("seg_count").unwrap().put_values(&b_seg_cnt, r_range)?;
+            }
 
-            let web_steps: Vec<WebStepDetail> = steps
-                .iter()
-                .step_by(WEB_STRIDE)
-                .map(|s| WebStepDetail {
-                    t: (s.time_sec * 1e3).round() / 1e3,
-                    r_s: s.r_s_tod,
-                    r_sun: s.r_sun_tod,
-                    h_tp: (s.h_tp_km * 1e3).round() / 1e3,
-                    s_tp: (s.s_tp_km * 1e2).round() / 1e2,
-                    th_sun: s.theta_sun_rad,
-                    p_unatt: (s.phi_unatt * 1e5).round() / 1e5,
-                    p_block: (s.phi_blocked * 1e5).round() / 1e5,
-                    phi_terrain: (s.phi_terrain * 1e5).round() / 1e5,
-                    p_atm: (s.phi_atm * 1e5).round() / 1e5,
-                    c_lat: (s.centroid_lat_deg * 1e4).round() / 1e4,
-                    c_lon: (s.centroid_lon_deg * 1e4).round() / 1e4,
-                    s_phi: s.shell_phi.to_vec(),
-                    s_ds: s.shell_slant_km.to_vec(),
-                    poly: (0..N_POLY_PTS)
-                        .step_by(2)
-                        .map(|p| [s.poly_lat_deg[p], s.poly_lon_deg[p]])
-                        .collect(),
-                })
-                .collect();
-
-            let detail = WebEventDetail {
-                event_id: w.event_id,
-                regime: regime_str,
-                t_start_sec: w.t_start,
-                t_end_sec: w.t_end,
-                steps: web_steps,
-            };
-            let json_path = format!("web_data/events/occ_{:04}.json", w.event_id);
-            fs::write(json_path, serde_json::to_string(&detail)?)?;
+            let sg_n = b_sds_seg.len();
+            if sg_n > 0 {
+                let sg_start = (global_seg_cursor as usize) - sg_n;
+                let sg_range = sg_start..(sg_start + sg_n);
+                file.variable_mut("seg_lat_idx").unwrap().put_values(&b_slat, sg_range.clone())?;
+                file.variable_mut("seg_lon_idx").unwrap().put_values(&b_slon, sg_range.clone())?;
+                file.variable_mut("seg_shell_idx").unwrap().put_values(&b_ssh, sg_range.clone())?;
+                file.variable_mut("seg_ds_km").unwrap().put_values(&b_sds_seg, sg_range)?;
+            }
         }
 
-        let s_range = batch_start_step..(batch_start_step + batch_step_count);
-        file.variable_mut("time_sec").unwrap().put_values(&b_time, s_range.clone())?;
-        file.variable_mut("h_tp_km").unwrap().put_values(&b_htp, s_range.clone())?;
-        file.variable_mut("s_tp_km").unwrap().put_values(&b_stp, s_range.clone())?;
-        file.variable_mut("theta_sun_rad").unwrap().put_values(&b_th, s_range.clone())?;
-        file.variable_mut("phi_unatt").unwrap().put_values(&b_punatt, s_range.clone())?;
-        file.variable_mut("phi_blocked").unwrap().put_values(&b_pblock, s_range.clone())?;
-        file.variable_mut("phi_terrain").unwrap().put_values(&b_pterrain, s_range.clone())?;
-        file.variable_mut("phi_atm").unwrap().put_values(&b_patm, s_range.clone())?;
-        file.variable_mut("centroid_lat_deg").unwrap().put_values(&b_clat, s_range.clone())?;
-        file.variable_mut("centroid_lon_deg").unwrap().put_values(&b_clon, s_range.clone())?;
-        file.variable_mut("r_s_tod_km").unwrap().put_values(&b_rs, (s_range.clone(), ..))?;
-        file.variable_mut("r_sun_tod_km").unwrap().put_values(&b_rsun, (s_range.clone(), ..))?;
-        file.variable_mut("r_tp_tod_km").unwrap().put_values(&b_rtp, (s_range.clone(), ..))?;
-        file.variable_mut("shell_phi").unwrap().put_values(&b_sphi, (s_range.clone(), ..))?;
-        file.variable_mut("shell_slant_km").unwrap().put_values(&b_sds, (s_range.clone(), ..))?;
-        file.variable_mut("footprint_lat_deg").unwrap().put_values(&b_plat, (s_range.clone(), ..))?;
-        file.variable_mut("footprint_lon_deg").unwrap().put_values(&b_plon, (s_range, ..))?;
-
-        println!(
-            "   Completed {}/{} events...",
-            (batch_idx * BATCH_SIZE + chunk.len()),
-            windows.len()
-        );
+        index_items.push(WebEventIndexItem {
+            event_id: w.event_id,
+            regime: regime_str,
+            t_start_sec: w.t_start,
+            t_end_sec: w.t_end,
+            duration_sec: w.t_end - w.t_start,
+            min_h_tp_km: (min_h * 1e3).round() / 1e3,
+            mean_r_s_km: ((sum_rs / n_steps as f64) * 1e2).round() / 1e2,
+            centroid_track: track,
+        });
+        let detail = WebEventDetail {
+            event_id: w.event_id,
+            regime: regime_str,
+            t_start_sec: w.t_start,
+            t_end_sec: w.t_end,
+            steps: web_steps,
+        };
+        fs::write(format!("web_data/events/occ_{:04}.json", w.event_id), serde_json::to_string(&detail)?)?;
+        println!("   Completed {}/{} events (#{:04}, {} steps)...", ev_idx + 1, windows.len(), w.event_id, n_steps);
     }
 
-    fs::write("web_data/events_index.json", serde_json::to_string(&index_items)?)?;
+    if !is_subset || !std::path::Path::new("web_data/events_index.json").exists() {
+        fs::write("web_data/events_index.json", serde_json::to_string(&index_items)?)?;
+    }
     println!("Done! Generated {} and web_data/ (with events_index.json).", OUTPUT_NC_PATH);
     Ok(())
 }

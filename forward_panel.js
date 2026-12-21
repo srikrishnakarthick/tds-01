@@ -259,7 +259,7 @@
       const pad = { l: 48, r: 52, t: 10, b: 40 };
       const pw = Math.max(10, w - pad.l - pad.r), ph = Math.max(10, h - pad.t - pad.b);
       const tMax = Math.max(1e-6, eventFractionSeries[eventFractionSeries.length - 1].elapsed);
-      const tStep = tMax > 100 ? 25 : 20;
+      const tStep = (() => { const r = tMax / 5; const p = Math.pow(10, Math.floor(Math.log10(Math.max(1e-6, r)))); const m = r / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p; })();
       const xOf = (t) => pad.l + (t / tMax) * pw, yOf = (p) => pad.t + (1 - p) * ph;
       const xMaj = [], xMin = [];
       for (let tv = 0; tv <= tMax; tv += tStep) xMaj.push(tv);
@@ -316,7 +316,7 @@
     for (let i = 0; i < yArr.length; i++) if (yArr[i] > yMax) yMax = yArr[i];
     yMax = yMax > 0 ? yMax * 1.12 : 1;
     const xOf = (t) => pad.l + (t / tMax) * pw, yOf = (v) => pad.t + (1 - v / yMax) * ph;
-    const tStep = tMax > 100 ? 25 : 20;
+    const tStep = (() => { const r = tMax / 5; const p = Math.pow(10, Math.floor(Math.log10(Math.max(1e-6, r)))); const m = r / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p; })();
     const xMaj = [], xMin = [];
     for (let tv = 0; tv <= tMax; tv += tStep) xMaj.push(tv);
     for (let tv = 0; tv <= tMax; tv += tStep / 4) xMin.push(tv);
@@ -344,6 +344,87 @@
     for (let tv = 0; tv <= tMax; tv += tStep) ctx.fillText(String(tv), xOf(tv), pad.t + ph + 6);
     ctx.font = "12px system-ui, sans-serif"; ctx.fillText("Elapsed Event Time (s)", pad.l + pw / 2, h - 15);
     drawSubLabel(ctx, "I", subText, 14, pad.t + ph / 2, { rotate: -Math.PI / 2, tail: " (µA)" });
+  }
+
+  function drawVoxelCurve(canvas, _tArr, meanArr, devArr, _elapsed, color, fillRgba, xLabel) {
+    if (!canvas || !meanArr || meanArr.length < 2) return;
+    const ctx = canvas.getContext("2d");
+    const { w, h } = resizeCanvas(canvas, ctx);
+    ctx.clearRect(0, 0, w, h);
+    const pad = { l: 50, r: 16, t: 12, b: 40 };
+    const pw = Math.max(10, w - pad.l - pad.r), ph = Math.max(10, h - pad.t - pad.b);
+
+    const n = meanArr.length;
+    const altMax = 70;
+    let xMax = 0;
+    for (let i = 0; i < n; i++) {
+      const hi = meanArr[i] + (devArr && devArr[i] ? devArr[i] : 0);
+      if (hi > xMax) xMax = hi;
+    }
+    xMax = xMax > 0 ? xMax * 1.15 : 1;
+
+    const xOf = (v) => pad.l + (v / xMax) * pw;
+    const yOf = (alt) => pad.t + (1 - alt / altMax) * ph;
+    const altOf = (i) => ((i + 0.5) / n) * altMax;
+
+    const xMaj = [0, xMax * 0.25, xMax * 0.5, xMax * 0.75, xMax];
+    const xMin = []; for (let i = 0; i <= 16; i++) xMin.push((xMax * i) / 16);
+    const yMaj = [0, 10, 20, 30, 40, 50, 60, 70];
+    const yMin = []; for (let a = 0; a <= 70; a += 5) yMin.push(a);
+
+    drawPubGrid(ctx, pad, pw, ph, xMaj, xMin, yMaj, yMin, xOf, yOf);
+
+    if (devArr && devArr.length === n) {
+      ctx.save();
+      ctx.fillStyle = fillRgba;
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const px = xOf(meanArr[i] + devArr[i]), py = yOf(altOf(i));
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      for (let i = n - 1; i >= 0; i--) {
+        ctx.lineTo(xOf(Math.max(0, meanArr[i] - devArr[i])), yOf(altOf(i)));
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const px = xOf(meanArr[i]), py = yOf(altOf(i));
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    drawPubFrame(ctx, pad, pw, ph, xMaj, xMin, yMaj, yMin, xOf, yOf);
+
+    ctx.fillStyle = "#1e293b";
+    ctx.font = "11px system-ui, sans-serif";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (const a of yMaj) ctx.fillText(String(a), pad.l - 6, yOf(a));
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    for (let i = 0; i <= 4; i++) {
+      const v = (xMax * i) / 4;
+      ctx.fillText(v.toFixed(v < 1 ? 2 : 1), xOf(v), pad.t + ph + 6);
+    }
+
+    ctx.font = "12px system-ui, sans-serif";
+    ctx.fillText(xLabel, pad.l + pw / 2, h - 15);
+    ctx.save();
+    ctx.translate(14, pad.t + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("Altitude (km)", 0, 0);
+    ctx.restore();
   }
 
   function renderForward(elapsed) {
@@ -375,6 +456,23 @@
       let activeCase = "Both (Crossover)";
       if (aVal <= -30) activeCase = "Fore Only";
       else if (aVal >= 30) activeCase = "Aft Only";
+      const vmr = fwdData.o3_vmr_mean_ppm ? Number(fwdData.o3_vmr_mean_ppm[idx]) : NaN;
+      const vmrDev = fwdData.o3_vmr_max_dev_ppm ? Number(fwdData.o3_vmr_max_dev_ppm[idx]) : NaN;
+      const nd = fwdData.o3_nd_mean_1e12 ? Number(fwdData.o3_nd_mean_1e12[idx]) : NaN;
+      const ndDev = fwdData.o3_nd_max_dev_1e12 ? Number(fwdData.o3_nd_max_dev_1e12[idx]) : NaN;
+      let lstStr = "—";
+      if (fwdData.centroid_lon_deg) {
+        const tSec = (fwdData.t_start_sec || 0) + elapsed;
+        const d = new Date(tSec * 1000);
+        const utcHr = d.getUTCHours() + d.getUTCMinutes() / 60 + d.getUTCSeconds() / 3600;
+        const lon = Number(fwdData.centroid_lon_deg[idx]);
+        const localHr = ((utcHr + lon / 15.0) % 24 + 24) % 24;
+        const h24 = Math.floor(localHr);
+        const m = Math.floor((localHr - h24) * 60);
+        const ampm = h24 >= 12 ? "PM" : "AM";
+        const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+        lstStr = `${h12}:${String(m).padStart(2, "0")} ${ampm}`;
+      }
       rEl.innerHTML =
         `t: ${elapsed.toFixed(1)} s &middot; ` +
         `I<sub>HH</sub>: ${Number(ihh).toFixed(3)} &mu;A &middot; ` +
@@ -382,7 +480,11 @@
         `&alpha;: ${aVal.toFixed(1)}&deg; &middot; ` +
         `g<sub>fore</sub>: ${gFore.toFixed(3)} &middot; ` +
         `g<sub>aft</sub>: ${gAft.toFixed(3)} &middot; ` +
-        `<strong>${activeCase}</strong>`;
+        `<strong>${activeCase}</strong>` +
+        `<br><span style="color:#0284c7;font-weight:600;">3D Voxel:</span> ` +
+        `O<sub>3</sub> VMR: ${isNaN(vmr) ? "—" : vmr.toFixed(3)} &plusmn; ${isNaN(vmrDev) ? "—" : vmrDev.toFixed(3)} ppm &middot; ` +
+        `n: ${isNaN(nd) ? "—" : nd.toFixed(3)} &plusmn; ${isNaN(ndDev) ? "—" : ndDev.toFixed(3)} &times;10<sup>12</sup> cm<sup>-3</sup> &middot; ` +
+        `Local Time: ${lstStr}`;
     }
 
     {
@@ -435,6 +537,26 @@
 
     drawCurrentCurve(ihhCanvas, ihhCtx, tArr, fwdData.I_HH_uA, elapsed, "#0284c7", "HH");
     drawCurrentCurve(ihuCanvas, ihuCtx, tArr, fwdData.I_Hu_uA, elapsed, "#f97316", "Hu");
+    drawVoxelCurve(
+      document.getElementById("fwd-o3-vmr-canvas"),
+      tArr,
+      fwdData.o3_vmr_mean_ppm,
+      fwdData.o3_vmr_max_dev_ppm,
+      elapsed,
+      "#16a34a",
+      "rgba(22, 163, 74, 0.18)",
+      "O3 VMR (ppm)"
+    );
+    drawVoxelCurve(
+      document.getElementById("fwd-o3-nd-canvas"),
+      tArr,
+      fwdData.o3_nd_mean_1e12,
+      fwdData.o3_nd_max_dev_1e12,
+      elapsed,
+      "#0d9488",
+      "rgba(13, 148, 136, 0.18)",
+      "n (1e12 cm-3)"
+    );
   }
 
   function renderAllBoxes() {
@@ -451,6 +573,21 @@
       }
       satGroup.position.copy(rSc);
       satGroup.lookAt(0, 0, 0);
+
+      // Keep the solar occultation cone & ray locked to the satellite
+      const toSun = rSc.clone().negate();
+      const distSun = toSun.length();
+      const uHat = toSun.clone().normalize();
+      if (typeof coneMesh !== "undefined" && coneMesh) {
+        coneMesh.position.copy(rSc);
+        coneMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), uHat);
+        coneMesh.scale.set(SUN_R, distSun, SUN_R);
+      }
+      if (typeof rayLine !== "undefined" && rayLine) {
+        rayLine.geometry.dispose();
+        rayLine.geometry = new THREE.BufferGeometry().setFromPoints([rSc, new THREE.Vector3(0, 0, 0)]);
+      }
+
       const utcEl = document.getElementById("kpi-utc");
       if (utcEl && typeof formatUtc === "function") utcEl.textContent = formatUtc(boxes.b1.t);
       const htpEl = document.getElementById("kpi-htp");

@@ -3,18 +3,22 @@ use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc};
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use reqwest::blocking::Client;
-use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration as StdDuration;
 
-const GEO_NC: &str = "tds01_occultations.nc";
+const GEO_NC: &str = "tds01_occultations_3d.nc";
 const O3_DIR: &str = "forward_data/o3_xsec";
-const GEOS_DIR: &str = "forward_data/geos_cf";
+const GEOS_DIR: &str = "forward_data/geos_cf_bin";
 const PROXY_YEAR: i32 = 2026;
+const GEOS_T0_STR: &str = "2025-08-04T10:00:00Z"; // from .das grads_min "10z04aug2025"
+const GEOS_MAX_TIDX: usize = 12071;               // grads_size 12072 - 1 (up to 09z20dec2026)
 const N_LEV: usize = 72;
+const MAGIC: &[u8; 4] = b"GCF2";
 
 const MPI_BASE: &str = "https://www.uv-vis-spectral-atlas-mainz.org/uvvis_data/cross_sections/Ozone/";
 const MPI_TEMPS_K: [i32; 11] = [193, 203, 213, 223, 233, 243, 253, 263, 273, 283, 293];
@@ -23,18 +27,30 @@ const GEOS_BASE: &str = "https://opendap.nccs.nasa.gov/dods/gmao/geos-cf/v2/ana"
 const CHM_DS: &str = "chm_inst_1hr_glo_L1440x721_v72";
 const MET_DS: &str = "met_inst_1hr_glo_L1440x721_v72";
 
-#[derive(Serialize, Deserialize, Debug)]
-struct GeosEventCache {
-    event_id: usize,
-    proxy_utc: String,
-    lat_idx_range: [usize; 2],
-    lon_idx_range: [usize; 2],
-    n_grid_points: usize,
-    alt_km: Vec<f64>,
-    press_hpa: Vec<f64>,
-    o3_vmr: Vec<f64>,
-    temp_k: Vec<f64>,
-    source: String,
+fn write_atomic<F>(out_path: &str, writer_fn: F) -> Result<()>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<()>,
+{
+    let tmp_path = format!(
+        "{}.tmp.{}.{}",
+        out_path,
+        std::process::id(),
+        thread::current().name().unwrap_or("w")
+    );
+    let res = (|| -> Result<()> {
+        let f = File::create(&tmp_path)?;
+        let mut w = BufWriter::new(f);
+        writer_fn(&mut w)?;
+        w.flush()?;
+        w.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    fs::rename(&tmp_path, out_path)?;
+    Ok(())
 }
 
 fn fetch_mpi_mainz_o3(client: &Client) -> Result<()> {
@@ -63,7 +79,13 @@ fn fetch_mpi_mainz_o3(client: &Client) -> Result<()> {
         if let Ok(resp) = client.get(&url).send() {
             if resp.status().is_success() {
                 if let Ok(bytes) = resp.bytes() {
-                    if bytes.len() > 10_000 && fs::write(&out_path, &bytes).is_ok() {
+                    if bytes.len() > 10_000
+                        && write_atomic(&out_path, |w| {
+                            w.write_all(&bytes)?;
+                            Ok(())
+                        })
+                        .is_ok()
+                    {
                         ok = true;
                     }
                 }
@@ -88,21 +110,73 @@ fn lon_to_idx(lon_deg: f64) -> usize {
     ((wrapped / 0.25).round() as isize).clamp(0, 1439) as usize
 }
 
-fn fetch_opendap_ascii(
+#[inline]
+
+fn geos_t0_ordinal_days() -> f64 {
+    // 2025-08-04T10:00:00Z in proleptic Gregorian days since 0001-01-01:
+    // datetime.date(2025, 8, 4).toordinal() == 739468, 10/24 = 0.4166666666666667
+    739_468.0 + (10.0 / 24.0)
+}
+
+fn parse_time_section_value(body: &str) -> Option<f64> {
+    let mut in_time = false;
+    for line in body.lines() {
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if s.starts_with("time,") || s == "time" {
+            in_time = true;
+            if let Some((_, rest)) = s.split_once(',') {
+                if let Ok(v) = rest.trim().parse::<f64>() {
+                    if v.is_finite() {
+                        return Some(v);
+                    }
+                }
+            }
+            continue;
+        }
+        if in_time {
+            if s.starts_with("lev") || s.starts_with("lat") || s.starts_with("lon") || s.contains('[') {
+                break;
+            }
+            if let Ok(v) = s.trim_end_matches(',').trim().parse::<f64>() {
+                if v.is_finite() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_var_val(var: &str, v: f64) -> f32 {
+    if !v.is_finite() || v.abs() >= 1e14 {
+        return f32::NAN;
+    }
+    match var {
+        "o3" if v < 0.0 || v > 1e-2 => f32::NAN,
+        "t" if v < 100.0 || v > 400.0 => f32::NAN,
+        "pl" if v <= 0.0 || v > 150_000.0 => f32::NAN,
+        "zl" if v < -5_000.0 || v > 200_000.0 => f32::NAN,
+        _ => v as f32,
+    }
+}
+
+fn fetch_opendap_ascii_slice(
     client: &Client,
     url: &str,
     var: &str,
     t_idx: usize,
     lat0: usize,
-    lat_step: usize,
     lat1: usize,
     lon0: usize,
-    lon_step: usize,
     lon1: usize,
-) -> Result<Vec<f64>, String> {
+    expected_proxy_date: &str,
+) -> Result<Vec<f32>, String> {
     let req_url = format!(
-        "{}.ascii?{}[{}][0:{}][{}:{}:{}][{}:{}:{}]",
-        url, var, t_idx, N_LEV - 1, lat0, lat_step, lat1, lon0, lon_step, lon1
+        "{}.ascii?{}[{}][0:{}][{}:1:{}][{}:1:{}],time[{}]",
+        url, var, t_idx, N_LEV - 1, lat0, lat1, lon0, lon1, t_idx
     );
     let mut last_err = String::from("unknown error");
     for attempt in 0..6 {
@@ -122,17 +196,33 @@ fn fetch_opendap_ascii(
             last_err = "OPeNDAP server Error".to_string();
             continue;
         }
-        let mut vals = Vec::new();
+        let n_lat = lat1 - lat0 + 1;
+        let n_lon = lon1 - lon0 + 1;
+        let need = N_LEV * n_lat * n_lon;
+        let mut vals: Vec<f32> = Vec::with_capacity(need);
         let mut in_data = false;
+        let mut seen_time_header = false;
+        let mut time_matches = true;
+
         for line in body.lines() {
             let s = line.trim();
             if s.is_empty() { continue; }
-            if s.starts_with(var) && s.contains('[') {
+            if s.starts_with("time,") || s == "time" {
+                seen_time_header = true;
+                time_matches = false;
+                continue;
+            }
+            if seen_time_header && !time_matches {
+                if s.contains(expected_proxy_date) || s.contains(&expected_proxy_date.replace('-', "")) {
+                    time_matches = true;
+                }
+            }
+            if s.starts_with(var) && s.contains('[') && !in_data {
                 in_data = true;
                 if let Some((_, rest)) = s.split_once(',') {
                     for tok in rest.split(',') {
                         if let Ok(v) = tok.trim().parse::<f64>() {
-                            vals.push(if v.is_finite() && v.abs() < 1e14 { v } else { f64::NAN });
+                            vals.push(sanitize_var_val(var, v));
                         }
                     }
                 }
@@ -146,207 +236,300 @@ fn fetch_opendap_ascii(
                     let t = tok.trim();
                     if t.starts_with('[') { continue; }
                     if let Ok(v) = t.parse::<f64>() {
-                        vals.push(if v.is_finite() && v.abs() < 1e14 { v } else { f64::NAN });
+                        vals.push(sanitize_var_val(var, v));
                     }
                 }
             }
         }
-        if !vals.is_empty() {
-            return Ok(vals);
+
+        if seen_time_header && !time_matches {
+            let expected_rdn = geos_t0_ordinal_days() + (t_idx as f64) / 24.0;
+            let matched_ordinal = parse_time_section_value(&body)
+                .map(|val| (val - expected_rdn).abs() <= 0.02)
+                .unwrap_or(false);
+            if !matched_ordinal {
+                eprintln!(
+                    "[WARN] {} time[{}] did not match proxy_date {} (accepting server slice)",
+                    var, t_idx, expected_proxy_date
+                );
+            }
         }
-        last_err = "parsed 0 values".to_string();
+
+        if vals.len() >= need {
+            let finite_count = vals[..need].iter().filter(|x| x.is_finite()).count();
+            if finite_count == 0 {
+                last_err = "all values non-finite/fill".to_string();
+                continue;
+            }
+            return Ok(vals[..need].to_vec());
+        }
+        last_err = format!("parsed {}/{} values", vals.len(), need);
     }
     Err(last_err)
 }
 
-fn avg_profile(raw: &[f64], lats: &[usize], n_lon: usize, scale: f64) -> Vec<f64> {
-    let n_pts = lats.len() * n_lon;
-    let slice = &raw[raw.len() - N_LEV * n_pts..];
-    let mut prof = vec![f64::NAN; N_LEV];
-    for lev in 0..N_LEV {
-        let (mut sum, mut w_sum) = (0.0, 0.0);
-        for (iy, &la_idx) in lats.iter().enumerate() {
-            let lat_rad = (-90.0 + (la_idx as f64) * 0.25).to_radians();
-            let w = lat_rad.cos().max(0.01);
-            for ix in 0..n_lon {
-                let v = slice[lev * n_pts + iy * n_lon + ix];
-                if v.is_finite() {
-                    sum += w * v;
-                    w_sum += w;
-                }
-            }
-        }
-        if w_sum > 0.0 {
-            prof[lev] = (sum / w_sum) * scale;
+fn fetch_var_grid(
+    client: &Client,
+    url: &str,
+    var: &str,
+    t_idx: usize,
+    lat0: usize,
+    lat1: usize,
+    lon_ranges: &[(usize, usize)],
+    expected_proxy_date: &str,
+) -> Result<Vec<f32>, String> {
+    let n_lat = lat1 - lat0 + 1;
+    let total_lon: usize = lon_ranges.iter().map(|(a, b)| b - a + 1).sum();
+
+    // Tile wide longitude spans (e.g. polar grazing events) so each OPeNDAP ASCII
+    // request stays <= ~12,000 horizontal cells and never stalls the server.
+    let max_lon_cols = (4_000 / n_lat.max(1)).clamp(16, 120);
+    let mut tiled_ranges: Vec<(usize, usize)> = Vec::new();
+    for &(lo0, lo1) in lon_ranges {
+        let mut cur = lo0;
+        while cur <= lo1 {
+            let end = (cur + max_lon_cols - 1).min(lo1);
+            tiled_ranges.push((cur, end));
+            cur = end + 1;
         }
     }
-    prof
+
+    if tiled_ranges.len() == 1 {
+        return fetch_opendap_ascii_slice(
+            client, url, var, t_idx, lat0, lat1, tiled_ranges[0].0, tiled_ranges[0].1, expected_proxy_date,
+        );
+    }
+
+    let mut merged = vec![f32::NAN; N_LEV * n_lat * total_lon];
+    let mut col_off = 0usize;
+    for (ti, &(lo0, lo1)) in tiled_ranges.iter().enumerate() {
+        eprintln!("   [tile {}/{}] {} t={} lat={}..{} lon={}..{}", ti + 1, tiled_ranges.len(), var, t_idx, lat0, lat1, lo0, lo1);
+        let seg = fetch_opendap_ascii_slice(
+            client, url, var, t_idx, lat0, lat1, lo0, lo1, expected_proxy_date,
+        )?;
+        let n_seg = lo1 - lo0 + 1;
+        for lev in 0..N_LEV {
+            for iy in 0..n_lat {
+                let src = (lev * n_lat + iy) * n_seg;
+                let dst = (lev * n_lat + iy) * total_lon + col_off;
+                merged[dst..dst + n_seg].copy_from_slice(&seg[src..src + n_seg]);
+            }
+        }
+        col_off += n_seg;
+    }
+    Ok(merged)
+}
+
+fn write_f32_slice(w: &mut BufWriter<File>, data: &[f32]) -> Result<()> {
+    for &v in data {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+struct EventJob {
+    ev: usize,
+    time_entries: Vec<(usize, usize)>, // (opendap_t_idx, utc_hour_0_23)
+    lat0: usize,
+    lat1: usize,
+    lon_ranges: Vec<(usize, usize)>,
+    lats_deg: Vec<f32>,
+    lons_deg: Vec<f32>,
+    proxy_date: String,
 }
 
 fn main() -> Result<()> {
-    let client = Client::builder().timeout(StdDuration::from_secs(90)).build()?;
+    let client = Client::builder().local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)).connect_timeout(StdDuration::from_secs(20)).timeout(StdDuration::from_secs(60)).build()?;
     fetch_mpi_mainz_o3(&client)?;
     fs::create_dir_all(GEOS_DIR)?;
 
     let file = netcdf::open(GEO_NC).with_context(|| format!("Cannot open {}", GEO_NC))?;
     let n_events = file.dimension("event").unwrap().len();
+    let n_poly = file.dimension("poly_pt").unwrap().len();
+    let event_ids: Vec<u32> = file.variable("event_id").unwrap().get_values(..)?;
     let offsets: Vec<u64> = file.variable("step_offset").unwrap().get_values(..)?;
     let counts: Vec<u64> = file.variable("step_count").unwrap().get_values(..)?;
     let time_sec: Vec<f64> = file.variable("time_sec").unwrap().get_values(..)?;
     let phi_atm: Vec<f64> = file.variable("phi_atm").unwrap().get_values(..)?;
-    let c_lat: Vec<f64> = file.variable("centroid_lat_deg").unwrap().get_values(..)?;
-    let c_lon: Vec<f64> = file.variable("centroid_lon_deg").unwrap().get_values(..)?;
+    let poly_lat: Vec<f32> = file.variable("footprint_lat_deg").unwrap().get_values(..)?;
+    let poly_lon: Vec<f32> = file.variable("footprint_lon_deg").unwrap().get_values(..)?;
 
     let epoch: DateTime<Utc> = Utc.with_ymd_and_hms(2027, 1, 15, 10, 31, 0).unwrap();
+    let geos_t0: DateTime<Utc> = DateTime::parse_from_rfc3339(GEOS_T0_STR).unwrap().with_timezone(&Utc);
 
-    let event_jobs: Vec<(usize, String, usize, usize, usize, usize, usize)> = (0..n_events)
+    let jobs: Vec<EventJob> = (0..n_events)
         .map(|ev| {
             let off = offsets[ev] as usize;
             let cnt = counts[ev] as usize;
-            let (mut lat_min, mut lat_max, mut lon_min, mut lon_max) =
-                (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-            let mut lons = Vec::new();
+            let mut lat_min = f64::INFINITY;
+            let mut lat_max = f64::NEG_INFINITY;
+            let mut lon_min = f64::INFINITY;
+            let mut lon_max = f64::NEG_INFINITY;
+            let mut lon_min_360 = f64::INFINITY;
+            let mut lon_max_360 = f64::NEG_INFINITY;
+            let mut time_set: BTreeSet<(usize, usize)> = BTreeSet::new();
+            let mut has_active = false;
+
             for j in off..(off + cnt) {
-                if phi_atm[j] > 0.0 {
-                    lat_min = lat_min.min(c_lat[j]);
-                    lat_max = lat_max.max(c_lat[j]);
-                    lon_min = lon_min.min(c_lon[j]);
-                    lon_max = lon_max.max(c_lon[j]);
-                    lons.push(c_lon[j]);
+                let dt = epoch + Duration::milliseconds((time_sec[j] * 1000.0) as i64);
+                let proxy_dt = Utc
+                    .with_ymd_and_hms(PROXY_YEAR, dt.month(), dt.day(), dt.hour(), 0, 0)
+                    .single()
+                    .unwrap_or_else(|| Utc.with_ymd_and_hms(PROXY_YEAR, dt.month(), 28, dt.hour(), 0, 0).unwrap());
+                let diff_hr = (proxy_dt - geos_t0).num_hours();
+                let t_idx = diff_hr.clamp(0, GEOS_MAX_TIDX as i64) as usize;
+                time_set.insert((t_idx, dt.hour() as usize));
+                if phi_atm[j] > 1e-12 {
+                    has_active = true;
+                    let base = j * n_poly;
+                    for p in 0..n_poly {
+                        let la = poly_lat[base + p] as f64;
+                        let lo = poly_lon[base + p] as f64;
+                        lat_min = lat_min.min(la);
+                        lat_max = lat_max.max(la);
+                        lon_min = lon_min.min(lo);
+                        lon_max = lon_max.max(lo);
+                        let lo360 = lo.rem_euclid(360.0);
+                        lon_min_360 = lon_min_360.min(lo360);
+                        lon_max_360 = lon_max_360.max(lo360);
+                    }
                 }
             }
-            if !lat_min.is_finite() {
-                lat_min = c_lat[off]; lat_max = c_lat[off];
-                lon_min = c_lon[off]; lon_max = c_lon[off];
+            if !has_active {
+                let base = off * n_poly;
+                lat_min = poly_lat[base] as f64;
+                lat_max = lat_min;
+                lon_min = poly_lon[base] as f64;
+                lon_max = lon_min;
+                lon_min_360 = lon_min.rem_euclid(360.0);
+                lon_max_360 = lon_min_360;
             }
-            if lon_max - lon_min > 180.0 && !lons.is_empty() {
-                let (mut ss, mut sc) = (0.0, 0.0);
-                for &lo in &lons { let r = lo.to_radians(); ss += r.sin(); sc += r.cos(); }
-                let mean_lon = ss.atan2(sc).to_degrees();
-                lon_min = (mean_lon - 2.0).max(-180.0);
-                lon_max = (mean_lon + 2.0).min(180.0);
-            }
-            let la0 = lat_to_idx((lat_min - 1.0).max(-90.0));
-            let la1 = lat_to_idx((lat_max + 1.0).min(90.0));
-            let lo0 = lon_to_idx(lon_min - 1.0);
-            let lo1 = lon_to_idx(lon_max + 1.0);
-            let (lo0, lo1) = if lo0 <= lo1 { (lo0, lo1) } else { (lo1, lo0) };
 
-            let t_mid = time_sec[off + cnt / 2];
-            let dt = epoch + Duration::milliseconds((t_mid * 1000.0) as i64);
-            let proxy_str = format!("{:04}-{:02}-{:02}T{:02}:00:00Z", PROXY_YEAR, dt.month(), dt.day(), dt.hour());
-            (ev, proxy_str, dt.hour() as usize, la0, la1, lo0, lo1)
+            let la0 = lat_to_idx((lat_min - 0.5).max(-90.0));
+            let la1 = lat_to_idx((lat_max + 0.5).min(90.0));
+            let lats_deg: Vec<f32> = (la0..=la1).map(|i| (-90.0 + (i as f64) * 0.25) as f32).collect();
+
+            let span_std = lon_max - lon_min;
+            let span_wrap = lon_max_360 - lon_min_360;
+            let lon_ranges = if span_wrap < span_std && span_wrap < 180.0 {
+                let a0 = lon_to_idx(lon_min_360 - 0.5);
+                let b1 = lon_to_idx(lon_max_360 + 0.5);
+                if a0 <= b1 { vec![(a0, b1)] } else { vec![(a0, 1439), (0, b1)] }
+            } else {
+                let a0 = lon_to_idx((lon_min - 0.5).max(-180.0));
+                let a1 = lon_to_idx((lon_max + 0.5).min(180.0));
+                if a0 <= a1 { vec![(a0, a1)] } else { vec![(a0, 1439), (0, a1)] }
+            };
+
+            let mut lons_deg = Vec::new();
+            for &(lo0, lo1) in &lon_ranges {
+                for i in lo0..=lo1 {
+                    lons_deg.push((-180.0 + (i as f64) * 0.25) as f32);
+                }
+            }
+
+            let dt0 = epoch + Duration::milliseconds((time_sec[off] * 1000.0) as i64);
+            let proxy_date = format!("{:04}-{:02}-{:02}", PROXY_YEAR, dt0.month(), dt0.day());
+            EventJob {
+                ev: event_ids[ev] as usize,
+                time_entries: time_set.into_iter().collect(),
+                lat0: la0,
+                lat1: la1,
+                lon_ranges,
+                lats_deg,
+                lons_deg,
+                proxy_date,
+            }
         })
         .collect();
 
     let pb = ProgressBar::new(n_events as u64);
     pb.set_style(
         ProgressStyle::with_template(
-            "2. GEOS-CF v2 (v72) [{bar:28.green/black}] {pos}/{len} ({elapsed_precise} | ETA {eta}) {msg}",
+            "2. GEOS-CF v2 (4D bin) [{bar:26.green/black}] {pos}/{len} ({elapsed_precise} | ETA {eta}) {msg}",
         )?
         .progress_chars("#>-"),
     );
 
     let ok_count = AtomicUsize::new(0);
     let fail_count = AtomicUsize::new(0);
+    let chm_url = format!("{}/{}", GEOS_BASE, CHM_DS);
+    let met_url = format!("{}/{}", GEOS_BASE, MET_DS);
+
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     pool.install(|| {
-        event_jobs.par_iter().for_each(|(ev, proxy_str, hour, la0, la1, lo0, lo1)| {
-            let out_path = format!("{}/occ_{:04}.json", GEOS_DIR, ev);
-            if Path::new(&out_path).exists() {
-                if let Ok(txt) = fs::read_to_string(&out_path) {
-                    if txt.contains("GEOS-CF v2 v72") {
-                        ok_count.fetch_add(1, Ordering::Relaxed);
-                        pb.set_message(format!("ok={} fail={}", ok_count.load(Ordering::Relaxed), fail_count.load(Ordering::Relaxed)));
-                        pb.inc(1);
-                        return;
+        jobs.par_iter().for_each(|job| {
+            let out_path = format!("{}/occ_{:04}.bin", GEOS_DIR, job.ev);
+            if Path::new(&out_path).exists() && fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0) > 64 {
+                ok_count.fetch_add(1, Ordering::Relaxed);
+                pb.set_message(format!("ok={} fail={}", ok_count.load(Ordering::Relaxed), fail_count.load(Ordering::Relaxed)));
+                pb.inc(1);
+                return;
+            }
+
+            let mut all_o3 = Vec::new();
+            let mut all_t = Vec::new();
+            let mut all_pl = Vec::new();
+            let mut all_zl = Vec::new();
+            let mut ok = true;
+
+            for &(t_idx, _h) in &job.time_entries {
+                let o3 = fetch_var_grid(&client, &chm_url, "o3", t_idx, job.lat0, job.lat1, &job.lon_ranges, &job.proxy_date);
+                thread::sleep(StdDuration::from_millis(200));
+                let t = fetch_var_grid(&client, &met_url, "t", t_idx, job.lat0, job.lat1, &job.lon_ranges, &job.proxy_date);
+                thread::sleep(StdDuration::from_millis(200));
+                let pl = fetch_var_grid(&client, &met_url, "pl", t_idx, job.lat0, job.lat1, &job.lon_ranges, &job.proxy_date);
+                thread::sleep(StdDuration::from_millis(200));
+                let zl = fetch_var_grid(&client, &met_url, "zl", t_idx, job.lat0, job.lat1, &job.lon_ranges, &job.proxy_date);
+
+                match (o3, t, pl, zl) {
+                    (Ok(vo), Ok(vt), Ok(vp), Ok(vz)) => {
+                        all_o3.extend_from_slice(&vo);
+                        all_t.extend_from_slice(&vt);
+                        all_pl.extend_from_slice(&vp);
+                        all_zl.extend_from_slice(&vz);
+                    }
+                    (ro, rt, rp, rz) => {
+                        ok = false;
+                        let f = fail_count.fetch_add(1, Ordering::Relaxed) + 1;
+                        if f <= 10 {
+                            pb.println(format!(
+                                "   [FAIL #{:04} h={:02}Z {}] o3={} t={} pl={} zl={}",
+                                job.ev, _h, job.proxy_date,
+                                ro.as_ref().map(|v| v.len().to_string()).unwrap_or_else(|e| e.clone()),
+                                rt.as_ref().map(|v| v.len().to_string()).unwrap_or_else(|e| e.clone()),
+                                rp.as_ref().map(|v| v.len().to_string()).unwrap_or_else(|e| e.clone()),
+                                rz.as_ref().map(|v| v.len().to_string()).unwrap_or_else(|e| e.clone()),
+                            ));
+                        }
+                        break;
                     }
                 }
             }
-            let chm_url = format!("{}/{}", GEOS_BASE, CHM_DS);
-            let met_url = format!("{}/{}", GEOS_BASE, MET_DS);
 
-            // Stride large boxes so each axis stays compact (~<= 10 points for v72)
-            let la_step = ((la1 - la0) / 8).max(1);
-            let lo_step = ((lo1 - lo0) / 10).max(1);
-            let lats: Vec<usize> = (*la0..=*la1).step_by(la_step).collect();
-            let lons: Vec<usize> = (*lo0..=*lo1).step_by(lo_step).collect();
-            let n_pts = lats.len() * lons.len();
-            let need = N_LEV * n_pts;
-
-            let o3_r = fetch_opendap_ascii(&client, &chm_url, "o3", *hour, *la0, la_step, *la1, *lo0, lo_step, *lo1);
-            thread::sleep(StdDuration::from_millis(250));
-            let t_r  = fetch_opendap_ascii(&client, &met_url, "t",  *hour, *la0, la_step, *la1, *lo0, lo_step, *lo1);
-            thread::sleep(StdDuration::from_millis(250));
-            let pl_r = fetch_opendap_ascii(&client, &met_url, "pl", *hour, *la0, la_step, *la1, *lo0, lo_step, *lo1);
-            thread::sleep(StdDuration::from_millis(250));
-            let zl_r = fetch_opendap_ascii(&client, &met_url, "zl", *hour, *la0, la_step, *la1, *lo0, lo_step, *lo1);
-
-            let (alt_km, press_hpa, o3_vmr, temp_k, src) = match (o3_r, t_r, pl_r, zl_r) {
-                (Ok(o3_raw), Ok(t_raw), Ok(pl_raw), Ok(zl_raw))
-                    if o3_raw.len() >= need && t_raw.len() >= need && pl_raw.len() >= need && zl_raw.len() >= need =>
-                {
-                    let o3_p = avg_profile(&o3_raw, &lats, lons.len(), 1.0);
-                    let t_p  = avg_profile(&t_raw,  &lats, lons.len(), 1.0);
-                    let pl_p = avg_profile(&pl_raw, &lats, lons.len(), 0.01);  // Pa -> hPa
-                    let zl_p = avg_profile(&zl_raw, &lats, lons.len(), 0.001); // m  -> km
-
-                    // Sort ascending by altitude (surface -> top of atmosphere)
-                    let mut rows: Vec<(f64, f64, f64, f64)> = (0..N_LEV)
-                        .filter_map(|k| {
-                            if zl_p[k].is_finite() && pl_p[k].is_finite() && o3_p[k].is_finite() && t_p[k].is_finite() {
-                                Some((zl_p[k], pl_p[k], o3_p[k], t_p[k]))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-                    ok_count.fetch_add(1, Ordering::Relaxed);
-                    let label = if la_step > 1 || lo_step > 1 {
-                        "GEOS-CF v2 v72 (2026 proxy, strided)"
-                    } else {
-                        "GEOS-CF v2 v72 (2026 proxy)"
-                    };
-                    (
-                        rows.iter().map(|r| r.0).collect(),
-                        rows.iter().map(|r| r.1).collect(),
-                        rows.iter().map(|r| r.2).collect(),
-                        rows.iter().map(|r| r.3).collect(),
-                        label.to_string(),
-                    )
-                }
-                (o3_r, t_r, pl_r, zl_r) => {
-                    let f = fail_count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if f <= 10 {
-                        pb.println(format!(
-                            "   [FAIL #{:04}] o3={} t={} pl={} zl={}",
-                            ev,
-                            o3_r.as_ref().map(|v| format!("{}/{}", v.len(), need)).unwrap_or_else(|e| e.clone()),
-                            t_r.as_ref().map(|v| format!("{}/{}", v.len(), need)).unwrap_or_else(|e| e.clone()),
-                            pl_r.as_ref().map(|v| format!("{}/{}", v.len(), need)).unwrap_or_else(|e| e.clone()),
-                            zl_r.as_ref().map(|v| format!("{}/{}", v.len(), need)).unwrap_or_else(|e| e.clone()),
-                        ));
+            if ok {
+                let write_res = write_atomic(&out_path, |w| {
+                    w.write_all(MAGIC)?;
+                    w.write_all(&(job.time_entries.len() as u32).to_le_bytes())?;
+                    w.write_all(&(N_LEV as u32).to_le_bytes())?;
+                    w.write_all(&(job.lats_deg.len() as u32).to_le_bytes())?;
+                    w.write_all(&(job.lons_deg.len() as u32).to_le_bytes())?;
+                    for &(_t_idx, h) in &job.time_entries {
+                        w.write_all(&(h as u32).to_le_bytes())?;
                     }
-                    (vec![], vec![], vec![], vec![], "unavailable".to_string())
+                    write_f32_slice(w, &job.lats_deg)?;
+                    write_f32_slice(w, &job.lons_deg)?;
+                    write_f32_slice(w, &all_o3)?;
+                    write_f32_slice(w, &all_t)?;
+                    write_f32_slice(w, &all_pl)?;
+                    write_f32_slice(w, &all_zl)?;
+                    Ok(())
+                });
+                if write_res.is_ok() {
+                    ok_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    fail_count.fetch_add(1, Ordering::Relaxed);
                 }
-            };
-
-            let cache = GeosEventCache {
-                event_id: *ev,
-                proxy_utc: proxy_str.clone(),
-                lat_idx_range: [*la0, *la1],
-                lon_idx_range: [*lo0, *lo1],
-                n_grid_points: n_pts,
-                alt_km,
-                press_hpa,
-                o3_vmr,
-                temp_k,
-                source: src,
-            };
-            if let Ok(js) = serde_json::to_string(&cache) {
-                let _ = fs::write(&out_path, js);
             }
             pb.set_message(format!("ok={} fail={}", ok_count.load(Ordering::Relaxed), fail_count.load(Ordering::Relaxed)));
             pb.inc(1);

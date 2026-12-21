@@ -73,7 +73,8 @@ function sampleEventAt(tSec) {
     p_atm: typeof s0.p_atm === "number" ? lerp(s0.p_atm, s1.p_atm ?? s0.p_atm, f) : undefined,
     p_block: typeof s0.p_block === "number" ? lerp(s0.p_block, s1.p_block ?? s0.p_block, f) : undefined,
     phi_terrain: typeof s0.phi_terrain === "number" ? lerp(s0.phi_terrain, s1.phi_terrain ?? s0.phi_terrain, f) : undefined,
-    s_phi
+    s_phi,
+    poly: Array.isArray(s0.poly) ? s0.poly : undefined
   };
 }
 
@@ -855,8 +856,36 @@ function initMapCenterOnce(sMid) {
   const dl = Math.hypot(d[0], d[1], d[2]);
   const u = [d[0] / dl, d[1] / dl, d[2] / dl];
   const tC = -(rS[0] * u[0] + rS[1] * u[1] + rS[2] * u[2]);
-  const tp = [rS[0] + tC * u[0], rS[1] + tC * u[1], rS[2] + tC * u[2]];
-  mapCenterLon = eciToLatLon(tp, gmst).lon;
+  const tMax = Math.max(2000, 2.0 * Math.max(0, tC));
+
+  // Collect all longitudes along the full ray arc (0 -> tMax)
+  const lons = [];
+  const samples = 120;
+  for (let i = 0; i <= samples; i++) {
+    const tk = (i / samples) * tMax;
+    const pt = [rS[0] + tk * u[0], rS[1] + tk * u[1], rS[2] + tk * u[2]];
+    const ll = eciToLatLon(pt, gmst);
+    let lon = ((ll.lon + 180) % 360 + 360) % 360 - 180;
+    lons.push(lon);
+  }
+  lons.sort((a, b) => a - b);
+
+  // Find the largest empty gap between consecutive longitudes on the 360 deg circle
+  let maxGap = -1;
+  let seamLon = 0;
+  for (let i = 0; i < lons.length; i++) {
+    const a = lons[i];
+    const b = i + 1 < lons.length ? lons[i + 1] : lons[0] + 360;
+    const gap = b - a;
+    if (gap > maxGap) {
+      maxGap = gap;
+      seamLon = a + gap * 0.5;
+    }
+  }
+  // Place map center exactly 180 deg opposite the largest empty gap
+  let center = seamLon + 180;
+  center = ((center + 180) % 360 + 360) % 360 - 180;
+  mapCenterLon = center;
 }
 
 function wrapLonDelta(lon, center) {
@@ -1072,49 +1101,28 @@ function updateMapCanvas(s) {
       const discAtm = B * B - A * (Cbase - rAtm * rAtm);
       const discE = B * B - A * (Cbase - EARTH_R * EARTH_R);
 
-      if (discAtm > 0) {
-        const sdA = Math.sqrt(discAtm);
-        const tInA = Math.max(0, (-B - sdA) / A);
-        const tOutA = Math.min(tMax, (-B + sdA) / A);
-
-        // Unattenuated before entering 70 km shell
-        if (tInA > 5) unattSegs.push([0, tInA, rHat]);
-
-        if (discE > 0) {
-          const sdE = Math.sqrt(discE);
-          const tInE = Math.max(0, (-B - sdE) / A);
-          const tOutE = Math.min(tMax, (-B + sdE) / A);
-          // Attenuated ingress chord (0-70 km)
-          if (tInE - tInA > 5) attSegs.push([tInA, tInE, rHat]);
-          // Attenuated egress chord (0-70 km) on the far side of the limb
-          if (tOutA - tOutE > 5) attSegs.push([tOutE, tOutA, rHat]);
-          // Unattenuated after exiting atmosphere on the far side
-          if (tMax - tOutA > 5) unattSegs.push([tOutA, tMax, rHat]);
-        } else {
-          // Ray passes cleanly through 0-70 km shell
-          if (tOutA - tInA > 5) attSegs.push([tInA, tOutA, rHat]);
-          // Unattenuated after exiting 70 km shell toward the Sun
-          if (tMax - tOutA > 5) unattSegs.push([tOutA, tMax, rHat]);
-        }
-      } else {
-        // Entire ray misses 70 km shell -> unattenuated along [0, tMax]
-        unattSegs.push([0, tMax, rHat]);
-      }
+      // Draw continuous yellow beam along [0, tMax] so there is no gap beneath exact s.poly
+      unattSegs.push([0, tMax, rHat]);
     }
   }
 
   const drawRaySegments = (segs, color, width, steps) => {
+    const nSteps = Math.max(steps, 120);
     mapCtx.strokeStyle = color;
     mapCtx.lineWidth = width;
     mapCtx.lineCap = "round";
+    mapCtx.lineJoin = "round";
     for (const [t0, t1, rHat] of segs) {
       let prev = eciToLatLon([rS[0] + t0 * rHat[0], rS[1] + t0 * rHat[1], rS[2] + t0 * rHat[2]], gmst);
+      let prevX = wrapLonDelta(prev.lon, cLon);
       mapCtx.beginPath();
       let started = false;
-      for (let k = 1; k <= steps; k++) {
-        const tk = t0 + (k / steps) * (t1 - t0);
+      for (let k = 1; k <= nSteps; k++) {
+        const tk = t0 + (k / nSteps) * (t1 - t0);
         const cur = eciToLatLon([rS[0] + tk * rHat[0], rS[1] + tk * rHat[1], rS[2] + tk * rHat[2]], gmst);
-        if (Math.abs(wrapLonDelta(cur.lon, cLon) - wrapLonDelta(prev.lon, cLon)) <= 180) {
+        const curX = wrapLonDelta(cur.lon, cLon);
+        // Break stroke cleanly at map wrap seam (and reject huge polar jumps)
+        if (Math.abs(curX - prevX) < 180) {
           const p1 = latLonToXY(prev.lat, prev.lon, w, h);
           const p2 = latLonToXY(cur.lat, cur.lon, w, h);
           if (!started) {
@@ -1126,14 +1134,47 @@ function updateMapCanvas(s) {
           started = false;
         }
         prev = cur;
+        prevX = curX;
       }
       mapCtx.stroke();
     }
   };
 
   // Solid opaque colors (no alpha stacking or brown outline artifacts)
-  drawRaySegments(unattSegs, "#facc15", 3.2, 12); // Yellow: unattenuated (>70 km)
-  drawRaySegments(attSegs, "#f97316", 4.2, 10);   // Orange: attenuated (0-70 km)
+  drawRaySegments(unattSegs, "#facc15", 3.6, 12); // Yellow: unattenuated (>70 km)
+  // Approximate orange rays hidden so exact s.poly convex hull is shown cleanly
+
+  // Precomputed 3D convex-hull ground footprint boundary (s.poly from occ_XXXX.json)
+  if (Array.isArray(s.poly) && s.poly.length >= 3) {
+    const pts = s.poly.map((p) => {
+      if (Array.isArray(p)) return { lat: p[0], lon: p[1] };
+      if (p && typeof p.lat === "number" && typeof p.lon === "number") return p;
+      return null;
+    }).filter(Boolean);
+    if (pts.length >= 3) {
+      mapCtx.save();
+      mapCtx.fillStyle = "rgba(249, 115, 22, 0.65)";
+      mapCtx.strokeStyle = "#c2410c";
+      mapCtx.lineWidth = 2.0;
+      mapCtx.beginPath();
+      let prevLon = wrapLonDelta(pts[0].lon, cLon);
+      let startXY = latLonToXY(pts[0].lat, pts[0].lon, w, h);
+      mapCtx.moveTo(startXY.x, startXY.y);
+      for (let i = 1; i < pts.length; i++) {
+        const curLon = wrapLonDelta(pts[i].lon, cLon);
+        const xy = latLonToXY(pts[i].lat, pts[i].lon, w, h);
+        if (Math.abs(curLon - prevLon) <= 180) mapCtx.lineTo(xy.x, xy.y);
+        else mapCtx.moveTo(xy.x, xy.y);
+        prevLon = curLon;
+      }
+      if (Math.abs(wrapLonDelta(pts[0].lon, cLon) - prevLon) <= 180) {
+        mapCtx.closePath();
+      }
+      mapCtx.fill();
+      mapCtx.stroke();
+      mapCtx.restore();
+    }
+  }
 
   // Sub-satellite point (cyan dot)
   const subSat = eciToLatLon(rS, gmst);
@@ -1201,27 +1242,31 @@ function computeRayFractionsAtStep(s) {
   const dEarth = (0.0 - hCenter) / halfDiskKm;
   const dAtm = (70.0 - hCenter) / halfDiskKm;
 
-  let phiBlocked = circleSegmentFrac(dEarth);
+  let phiBlocked = (typeof s.p_block === "number") ? s.p_block : circleSegmentFrac(dEarth);
   const belowAtm = circleSegmentFrac(dAtm);
-  let phiAtm = Math.max(0, belowAtm - phiBlocked);
-  let phiUnatt = Math.max(0, 1.0 - belowAtm);
+  let phiAtm = (typeof s.p_atm === "number") ? s.p_atm : Math.max(0, belowAtm - phiBlocked);
+  let phiUnatt = (typeof s.p_unatt === "number") ? s.p_unatt : Math.max(0, 1.0 - belowAtm);
 
-  // Hook for terrain-induced blocking exported by the Rust pipeline (DEM/ETOPO2022)
+  // Terrain-induced blocking exported by the Rust pipeline (DEM/ETOPO2022)
   let phiTerrain = 0;
   if (typeof s.phi_terrain === "number") phiTerrain = s.phi_terrain;
   else if (typeof s.terrain_blocked_frac === "number") phiTerrain = s.terrain_blocked_frac;
-  if (phiTerrain > 0) {
+  if (phiTerrain > 0 && typeof s.p_atm !== "number") {
     const take = Math.min(phiTerrain, phiAtm);
     phiAtm -= take;
     phiTerrain = take;
   }
 
-  // Smooth shell altitude profile (fraction of solar disk below each 1 km shell h_m)
+  // Use real 3D CSR shell fractions (s.s_phi) from occ_XXXX.json when available
   const nShells = 70;
   const shells = new Array(nShells);
-  for (let m = 0; m < nShells; m++) {
-    const belowShell = circleSegmentFrac(((m + 0.5) - hCenter) / halfDiskKm);
-    shells[m] = Math.max(0, belowShell - phiBlocked) * 100.0;
+  if (Array.isArray(s.s_phi) && s.s_phi.length === nShells) {
+    for (let m = 0; m < nShells; m++) shells[m] = Math.max(0, s.s_phi[m]) * 100.0;
+  } else {
+    for (let m = 0; m < nShells; m++) {
+      const belowShell = circleSegmentFrac(((m + 0.5) - hCenter) / halfDiskKm);
+      shells[m] = Math.max(0, belowShell - phiBlocked) * 100.0;
+    }
   }
 
   return {
@@ -1239,11 +1284,29 @@ function buildEventFractionSeries() {
   if (!currentEvent || !currentEvent.steps || currentEvent.steps.length === 0) return null;
   const steps = currentEvent.steps;
   const t0 = steps[0].t;
-  return steps.map((st) => {
+  const raw = steps.map((st) => {
     const f = computeRayFractionsAtStep(st);
     f.elapsed = st.t - t0;
     return f;
   });
+
+  // 2-pass triangular/Gaussian smoothing sized to ~4% of event length to eliminate
+  // discrete Gauss-Legendre ray-ring quantization bumps while keeping sum = 1
+  const half = Math.max(2, Math.min(24, Math.round(raw.length * 0.04)));
+  const smoothPass = (arr) => arr.map((pt, i) => {
+    let sumB = 0, sumA = 0, sumW = 0;
+    for (let k = Math.max(0, i - half); k <= Math.min(arr.length - 1, i + half); k++) {
+      const w = (half + 1) - Math.abs(k - i);
+      sumB += arr[k].phi_blocked * w;
+      sumA += arr[k].phi_atm * w;
+      sumW += w;
+    }
+    const b = sumB / sumW;
+    const a = sumA / sumW;
+    return { ...pt, phi_blocked: b, phi_atm: a, phi_unatt: Math.max(0, 1.0 - b - a) };
+  });
+
+  return smoothPass(smoothPass(raw));
 }
 
 function initCharts() {
@@ -1394,7 +1457,7 @@ function updateCharts(s) {
 
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    const tStep = tMax > 100 ? 25 : 20;
+    const tStep = (() => { const r = tMax / 5; const p = Math.pow(10, Math.floor(Math.log10(Math.max(1e-6, r)))); const m = r / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p; })();
     for (let tv = 0; tv <= tMax; tv += tStep) {
       ctx.fillText(String(tv), xOf(tv), pad.t + ph + 6);
     }
