@@ -15,6 +15,10 @@ path = "src/fetch_forward.rs"
 name = "forward_model"
 path = "src/forward_model.rs"
 
+[[bin]]
+name = "backward_model"
+path = "src/backward_model.rs"
+
 [dependencies]
 anyhow = "1.0"
 chrono = "0.4"
