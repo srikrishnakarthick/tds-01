@@ -17,3 +17,4 @@ target/
 scripts/verify_outputs.py
 backups/
 web/
+*.wsl_bak

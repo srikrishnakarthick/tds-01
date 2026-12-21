@@ -474,7 +474,7 @@
     const noteEl = document.getElementById("bwd-footer-note");
 
     try {
-      const res = await fetch(`web_data/backward/bwd_${idStr}.json`, { cache: "no-store" });
+      const res = await fetch(`../web_data/backward/bwd_${idStr}.json`, { cache: "no-store" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = await res.json();
 

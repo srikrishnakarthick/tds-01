@@ -629,7 +629,7 @@
     const params = new URLSearchParams(window.location.search);
     const padded = String(Number(params.get("id") ?? 0)).padStart(4, "0");
     try {
-      const res = await fetch(`web_data/forward/fwd_${padded}.json`);
+      const res = await fetch(`../web_data/forward/fwd_${padded}.json`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       fwdData = await res.json();
     } catch (e) {

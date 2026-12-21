@@ -85,7 +85,7 @@ function renderTable() {
 }
 
 async function init() {
-  const res = await fetch("web_data/events_index.json");
+  const res = await fetch("../web_data/events_index.json");
   eventsIndex = await res.json();
   eventsIndex.forEach((ev) => {
     ev.region = classifyEventRegion(ev);
